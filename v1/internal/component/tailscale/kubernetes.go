@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"helm.sh/helm/v3/pkg/kube"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -53,13 +54,22 @@ func NewKubeAdapter(clientset kubernetes.Interface, dynamicClient dynamic.Interf
 
 // EnsureSecret creates or updates a secret, creating its namespace if needed.
 // Writing the same content twice leaves the secret unchanged.
+//
+// The secret is marked for Helm to keep. A chart given credentials as values
+// creates the same secret itself; once a release drops those values, Helm would
+// otherwise delete the secret written here. Helm reads the annotation from the
+// live object, so setting it before the upgrade is enough.
 func (k *KubeAdapter) EnsureSecret(ctx context.Context, namespace, name string, data map[string]string) error {
 	if err := k.ensureNamespace(ctx, namespace); err != nil {
 		return err
 	}
 
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Namespace:   namespace,
+			Annotations: map[string]string{kube.ResourcePolicyAnno: kube.KeepPolicy},
+		},
 		StringData: data,
 		Type:       corev1.SecretTypeOpaque,
 	}

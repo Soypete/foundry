@@ -12,7 +12,7 @@ import (
 // HelmClient defines the interface for Helm operations needed by Tailscale installer.
 // This interface allows for easier testing with mock implementations.
 type HelmClient interface {
-	AddRepo(ctx context.Context, opts helm.RepoAddOptions) error
+	repoAdder
 	Install(ctx context.Context, opts helm.InstallOptions) error
 	Upgrade(ctx context.Context, opts helm.UpgradeOptions) error
 	Uninstall(ctx context.Context, opts helm.UninstallOptions) error
@@ -27,6 +27,9 @@ const (
 	// Operator chart constants
 	OperatorChartName   = "tailscale-operator"
 	OperatorReleaseName = "tailscale-operator"
+
+	// operatorChart is the repository-qualified chart reference.
+	operatorChart = TailscaleRepoName + "/" + OperatorChartName
 
 	// Installation timeouts
 	DefaultInstallTimeout = 5 * time.Minute
@@ -56,17 +59,7 @@ func NewHelmInstaller(client HelmClient, config *Config) (*HelmInstaller, error)
 
 // AddRepository adds the Tailscale Helm repository.
 func (h *HelmInstaller) AddRepository(ctx context.Context) error {
-	opts := helm.RepoAddOptions{
-		Name:        TailscaleRepoName,
-		URL:         TailscaleRepoURL,
-		ForceUpdate: true, // Update if already exists
-	}
-
-	if err := h.client.AddRepo(ctx, opts); err != nil {
-		return fmt.Errorf("failed to add Tailscale repository: %w", err)
-	}
-
-	return nil
+	return addOperatorRepository(ctx, h.client)
 }
 
 // InstallOperator installs or upgrades the Tailscale operator Helm chart.
@@ -81,16 +74,15 @@ func (h *HelmInstaller) InstallOperator(ctx context.Context) error {
 		return fmt.Errorf("failed to generate Helm values: %w", err)
 	}
 
-	chart := fmt.Sprintf("%s/%s", TailscaleRepoName, OperatorChartName)
-
 	if h.releaseExists(ctx) {
-		return h.upgradeOperator(ctx, chart, values)
+		return h.upgradeOperator(ctx, values)
 	}
 
 	opts := helm.InstallOptions{
 		ReleaseName:     OperatorReleaseName,
 		Namespace:       DefaultNamespace,
-		Chart:           chart,
+		Chart:           operatorChart,
+		Version:         h.config.Version,
 		Values:          values,
 		CreateNamespace: true,
 		Wait:            true,
@@ -101,7 +93,7 @@ func (h *HelmInstaller) InstallOperator(ctx context.Context) error {
 		// List can fail transiently or lack permission, so a release may exist
 		// even when releaseExists said otherwise. Helm tells us definitively.
 		if strings.Contains(err.Error(), "cannot re-use a name") {
-			return h.upgradeOperator(ctx, chart, values)
+			return h.upgradeOperator(ctx, values)
 		}
 		return fmt.Errorf("failed to install Tailscale operator: %w", err)
 	}
@@ -109,15 +101,21 @@ func (h *HelmInstaller) InstallOperator(ctx context.Context) error {
 	return nil
 }
 
-// upgradeOperator upgrades the existing operator release in place.
-func (h *HelmInstaller) upgradeOperator(ctx context.Context, chart string, values map[string]interface{}) error {
+// upgradeOperator upgrades the existing operator release in place, replacing the
+// values it was deployed with.
+func (h *HelmInstaller) upgradeOperator(ctx context.Context, values map[string]interface{}) error {
 	opts := helm.UpgradeOptions{
 		ReleaseName: OperatorReleaseName,
 		Namespace:   DefaultNamespace,
-		Chart:       chart,
+		Chart:       operatorChart,
+		Version:     h.config.Version,
 		Values:      values,
 		Wait:        true,
 		Timeout:     DefaultInstallTimeout,
+		// Settings removed from stack.yaml must stop applying, and credentials an
+		// earlier install passed as values must not overwrite the OAuth secret.
+		ValuesPolicy: helm.ValuesReset,
+		DisableRetry: true,
 	}
 
 	if err := h.client.Upgrade(ctx, opts); err != nil {
@@ -131,31 +129,50 @@ func (h *HelmInstaller) upgradeOperator(ctx context.Context, chart string, value
 // A failed List is reported as "not present"; InstallOperator recovers from a
 // wrong answer via Helm's own name-in-use error.
 func (h *HelmInstaller) releaseExists(ctx context.Context) bool {
-	releases, err := h.client.List(ctx, DefaultNamespace)
-	if err != nil {
-		return false
-	}
-	for _, rel := range releases {
-		if rel.Name == OperatorReleaseName {
-			return true
-		}
-	}
-	return false
+	rel, err := h.findRelease(ctx)
+	return err == nil && rel != nil
 }
 
 // ReleaseStatus returns the operator release's Helm status and whether it
 // exists. Used by the health command.
 func (h *HelmInstaller) ReleaseStatus(ctx context.Context) (string, bool, error) {
+	rel, err := h.findRelease(ctx)
+	if err != nil || rel == nil {
+		return "", false, err
+	}
+	return rel.Status, true, nil
+}
+
+// findRelease returns the operator's Helm release, or nil when there is none.
+func (h *HelmInstaller) findRelease(ctx context.Context) (*helm.Release, error) {
 	releases, err := h.client.List(ctx, DefaultNamespace)
 	if err != nil {
-		return "", false, fmt.Errorf("failed to list Helm releases: %w", err)
+		return nil, fmt.Errorf("failed to list Helm releases: %w", err)
 	}
-	for _, rel := range releases {
-		if rel.Name == OperatorReleaseName {
-			return rel.Status, true, nil
+	for i := range releases {
+		if releases[i].Name == OperatorReleaseName {
+			return &releases[i], nil
 		}
 	}
-	return "", false, nil
+	return nil, nil
+}
+
+// repoAdder registers a Helm chart repository.
+type repoAdder interface {
+	AddRepo(ctx context.Context, opts helm.RepoAddOptions) error
+}
+
+// addOperatorRepository adds or refreshes the Tailscale chart repository.
+func addOperatorRepository(ctx context.Context, client repoAdder) error {
+	opts := helm.RepoAddOptions{
+		Name:        TailscaleRepoName,
+		URL:         TailscaleRepoURL,
+		ForceUpdate: true, // Update if already exists
+	}
+	if err := client.AddRepo(ctx, opts); err != nil {
+		return fmt.Errorf("failed to add Tailscale repository: %w", err)
+	}
+	return nil
 }
 
 // UninstallOperator uninstalls the Tailscale operator Helm chart.

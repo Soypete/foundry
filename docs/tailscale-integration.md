@@ -143,13 +143,21 @@ components:
     oauth_client_id: ${secret:tailscale:client_id}
     oauth_client_secret: ${secret:tailscale:client_secret}
 
-    # Optional: pin the operator image.
-    # operator_image: tailscale/operator:v1.98.9
+    # Optional: operator chart version. Defaults to the newest available;
+    # --version on the command line takes precedence.
+    # version: 1.106.5
 
-    # Optional: ACL tags for operator-managed devices.
-    # Defaults to [tag:k8s-foundry].
+    # Optional: override the operator image. Leave this unset to run the image
+    # that matches the chart version. `component upgrade` refuses to run while
+    # a release pins an image tag, because the operator would not move.
+    # operator_image: tailscale/k8s-operator:v1.106.5
+
+    # Optional: ACL tags for the operator, and for the Connector if there is
+    # one. They must match the OAuth client's tags, and the tailnet policy must
+    # let the operator own them. Defaults to tag:k8s-operator for the operator
+    # and tag:k8s for a Connector.
     # tags:
-    #   - tag:k8s-foundry
+    #   - tag:k8s-operator
 
     # Optional: subnet routes to advertise on the tailnet.
     #
@@ -158,6 +166,10 @@ components:
     # Connector is created at all -- which is the correct default.
     # advertise_routes:
     #   - 172.16.5.0/24
+
+    # Optional: deploy a nameserver so pods can resolve tailnet names. Off by
+    # default; exposing services on the tailnet does not need it.
+    # dns_config: true
 ```
 
 Credentials are stored in OpenBAO at `foundry-core/tailscale` with keys
@@ -171,7 +183,31 @@ foundry component install tailscale
 ```
 
 Idempotent, and it converges onto an operator that was installed outside
-Foundry rather than failing on the existing Helm release.
+Foundry rather than failing on the existing Helm release. Converging replaces
+the release's Helm values with the settings in `stack.yaml`, rewrites the
+`operator-oauth` secret, and without `--version` (or `version` in the config)
+moves the operator to the newest chart.
+
+### Upgrading
+
+To change only the operator's version, preview the upgrade and then run it:
+
+```bash
+foundry component upgrade tailscale --version 1.106.5 --dry-run
+foundry component upgrade tailscale --version 1.106.5
+```
+
+The release keeps the values it already has, and `stack.yaml` is not applied.
+Foundry does not write the OAuth secret or create a Connector or DNSConfig.
+
+The upgrade stops, with instructions, if the release passes OAuth credentials as
+Helm values (Helm would write them back over the live secret), pins the operator
+image, is already on a newer version, or has an unfinished Helm operation. A
+pinned proxy image (`proxyConfig.image`) does not stop it, but those proxies
+stay on the pinned version.
+
+If `stack.yaml` sets `version`, update it too, or the next
+`foundry component install tailscale` moves the operator back.
 
 ### Checking state
 

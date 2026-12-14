@@ -138,7 +138,7 @@ func TestDeployConnector(t *testing.T) {
 			connectorRoutes(t, client.manifestsApplied[0]))
 	})
 
-	t.Run("uses the default tag when none configured", func(t *testing.T) {
+	t.Run("omits tags when none configured", func(t *testing.T) {
 		client := &mockKubernetesClient{}
 		installer, err := NewCRDInstaller(client, &Config{
 			AdvertiseRoutes: []string{testExtraRoute},
@@ -146,7 +146,8 @@ func TestDeployConnector(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, installer.DeployConnector(context.Background()))
 
-		assert.Equal(t, []string{DefaultTag}, connectorTags(t, client.manifestsApplied[0]))
+		spec := client.manifestsApplied[0]["spec"].(map[string]interface{})
+		assert.NotContains(t, spec, "tags", "the operator must apply its own default")
 	})
 
 	// Configured tags previously had the default appended, so a caller asking
@@ -197,9 +198,17 @@ func TestDeployConnector(t *testing.T) {
 }
 
 func TestDeployDNSConfig(t *testing.T) {
-	t.Run("applies a DNSConfig", func(t *testing.T) {
+	t.Run("skipped unless enabled", func(t *testing.T) {
 		client := &mockKubernetesClient{}
 		installer, err := NewCRDInstaller(client, &Config{})
+		require.NoError(t, err)
+		require.NoError(t, installer.DeployDNSConfig(context.Background()))
+		assert.Empty(t, client.manifestsApplied)
+	})
+
+	t.Run("applies a DNSConfig", func(t *testing.T) {
+		client := &mockKubernetesClient{}
+		installer, err := NewCRDInstaller(client, &Config{DNSConfig: true})
 		require.NoError(t, err)
 		require.NoError(t, installer.DeployDNSConfig(context.Background()))
 
@@ -212,7 +221,7 @@ func TestDeployDNSConfig(t *testing.T) {
 	// not advertise anything outward, so it is safe without routes.
 	t.Run("applied even with no advertise routes", func(t *testing.T) {
 		client := &mockKubernetesClient{}
-		installer, err := NewCRDInstaller(client, &Config{})
+		installer, err := NewCRDInstaller(client, &Config{DNSConfig: true})
 		require.NoError(t, err)
 		require.NoError(t, installer.DeployDNSConfig(context.Background()))
 		assert.Len(t, client.manifestsApplied, 1)
@@ -220,7 +229,7 @@ func TestDeployDNSConfig(t *testing.T) {
 
 	t.Run("propagates apply failure", func(t *testing.T) {
 		client := &mockKubernetesClient{applyErr: fmt.Errorf("apply rejected")}
-		installer, err := NewCRDInstaller(client, &Config{})
+		installer, err := NewCRDInstaller(client, &Config{DNSConfig: true})
 		require.NoError(t, err)
 
 		err = installer.DeployDNSConfig(context.Background())

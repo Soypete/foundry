@@ -27,7 +27,7 @@ func TestHelmIntegration(t *testing.T) {
 	clusterName := fmt.Sprintf("foundry-helm-test-%d", time.Now().Unix())
 
 	// Create Kind provider
-	provider := cluster.NewProvider()
+	provider := newKindProvider()
 
 	// Create Kind cluster configuration
 	kindCfg := &kindconfig.Cluster{

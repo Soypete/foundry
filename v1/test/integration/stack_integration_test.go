@@ -631,7 +631,7 @@ func TestStackPhase3_OpenBAO_PowerDNS_Zot_K3s(t *testing.T) {
 // createKindCluster creates a Kind cluster and returns kubeconfig data and cleanup function
 func createKindCluster(ctx context.Context, t *testing.T, clusterName string) ([]byte, func()) {
 	// Import Kind packages
-	provider := cluster.NewProvider()
+	provider := newKindProvider()
 
 	// Create Kind cluster configuration
 	kindCfg := &kindconfig.Cluster{
