@@ -9,6 +9,7 @@ var Command = &cli.Command{
 	Commands: []*cli.Command{
 		ListCommand,
 		InstallCommand,
+		UpgradeCommand,
 		StatusCommand,
 		TailscaleCommand,
 	},

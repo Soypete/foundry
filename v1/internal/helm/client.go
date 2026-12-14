@@ -48,6 +48,33 @@ func isTransientError(err error) bool {
 	return false
 }
 
+// retryTransient runs fn, retrying transient errors with exponential backoff.
+// Notices go to stderr so they never mix with a command's output.
+func retryTransient(operation string, fn func() error) error {
+	var lastErr error
+	delay := retryDelay
+
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			fmt.Fprintf(os.Stderr, "  Retrying %s (attempt %d/%d) after transient error...\n", operation, attempt+1, maxRetries+1)
+			time.Sleep(delay)
+			delay *= retryBackoff
+		}
+
+		err := fn()
+		if err == nil {
+			return nil
+		}
+
+		lastErr = err
+		if !isTransientError(err) {
+			return err
+		}
+	}
+
+	return fmt.Errorf("%s failed after %d retries: %w", operation, maxRetries+1, lastErr)
+}
+
 // Client wraps Helm SDK operations
 type Client struct {
 	namespace  string
@@ -212,28 +239,7 @@ func (c *Client) Install(ctx context.Context, opts InstallOptions) error {
 		namespace = c.namespace
 	}
 
-	var lastErr error
-	delay := retryDelay
-
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			fmt.Printf("  Retrying install (attempt %d/%d) after transient error...\n", attempt+1, maxRetries+1)
-			time.Sleep(delay)
-			delay *= retryBackoff
-		}
-
-		err := c.doInstall(ctx, opts, namespace)
-		if err == nil {
-			return nil
-		}
-
-		lastErr = err
-		if !isTransientError(err) {
-			return err
-		}
-	}
-
-	return fmt.Errorf("install failed after %d retries: %w", maxRetries+1, lastErr)
+	return retryTransient("install", func() error { return c.doInstall(ctx, opts, namespace) })
 }
 
 // doInstall performs the actual Helm install operation
@@ -304,60 +310,96 @@ func normalizeValues(values map[string]interface{}) (map[string]interface{}, err
 	return normalized, nil
 }
 
-// Upgrade upgrades a Helm release with retry logic for transient errors
+// Upgrade upgrades a Helm release, retrying transient errors unless
+// opts.DisableRetry is set.
 func (c *Client) Upgrade(ctx context.Context, opts UpgradeOptions) error {
+	if err := validateUpgradeOptions(opts); err != nil {
+		return err
+	}
+
+	run := func() error { return c.doUpgrade(ctx, opts) }
+	if opts.DisableRetry {
+		return run()
+	}
+
+	return retryTransient("upgrade", run)
+}
+
+// PreviewUpgrade renders the manifest an Upgrade with the same options would
+// apply, without changing the cluster or recording a release revision.
+//
+// The render is a server-side dry run: it reads the existing release and
+// validates against the live API. Secret contents are hidden in the result.
+func (c *Client) PreviewUpgrade(ctx context.Context, opts UpgradeOptions) (string, error) {
+	if err := validateUpgradeOptions(opts); err != nil {
+		return "", err
+	}
+
+	namespace := c.namespaceOrDefault(opts.Namespace)
+	actionConfig, err := c.getActionConfig(namespace)
+	if err != nil {
+		return "", err
+	}
+
+	rel, err := c.runUpgrade(ctx, newPreviewAction(actionConfig, opts, namespace), opts)
+	if err != nil {
+		return "", fmt.Errorf("failed to preview upgrade: %w", err)
+	}
+
+	return rel.Manifest, nil
+}
+
+// validateUpgradeOptions checks the options every upgrade needs.
+func validateUpgradeOptions(opts UpgradeOptions) error {
 	if opts.ReleaseName == "" {
 		return fmt.Errorf("release name cannot be empty")
 	}
 	if opts.Chart == "" {
 		return fmt.Errorf("chart cannot be empty")
 	}
-
-	namespace := opts.Namespace
-	if namespace == "" {
-		namespace = c.namespace
-	}
-
-	var lastErr error
-	delay := retryDelay
-
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			fmt.Printf("  Retrying upgrade (attempt %d/%d) after transient error...\n", attempt+1, maxRetries+1)
-			time.Sleep(delay)
-			delay *= retryBackoff
-		}
-
-		err := c.doUpgrade(ctx, opts, namespace)
-		if err == nil {
-			return nil
-		}
-
-		lastErr = err
-		if !isTransientError(err) {
-			return err
-		}
-	}
-
-	return fmt.Errorf("upgrade failed after %d retries: %w", maxRetries+1, lastErr)
+	return nil
 }
 
-// doUpgrade performs the actual Helm upgrade operation
-func (c *Client) doUpgrade(ctx context.Context, opts UpgradeOptions, namespace string) error {
-	actionConfig, err := c.getActionConfig(namespace)
-	if err != nil {
-		return err
+// namespaceOrDefault returns namespace, or the client's own when it is empty.
+func (c *Client) namespaceOrDefault(namespace string) string {
+	if namespace == "" {
+		return c.namespace
 	}
+	return namespace
+}
 
+// newUpgradeAction translates options into a Helm upgrade action.
+func newUpgradeAction(actionConfig *action.Configuration, opts UpgradeOptions, namespace string) *action.Upgrade {
 	upgradeAction := action.NewUpgrade(actionConfig)
 	upgradeAction.Namespace = namespace
 	upgradeAction.Wait = opts.Wait
 	upgradeAction.Install = opts.Install
+	upgradeAction.ResetValues = opts.ValuesPolicy == ValuesReset
+	upgradeAction.ResetThenReuseValues = opts.ValuesPolicy == ValuesMerge
 	if opts.Timeout > 0 {
 		upgradeAction.Timeout = opts.Timeout
 	}
 	if opts.Version != "" {
 		upgradeAction.Version = opts.Version
+	}
+	return upgradeAction
+}
+
+// newPreviewAction is newUpgradeAction restricted to a server-side dry run.
+func newPreviewAction(actionConfig *action.Configuration, opts UpgradeOptions, namespace string) *action.Upgrade {
+	previewAction := newUpgradeAction(actionConfig, opts, namespace)
+	previewAction.DryRun = true
+	previewAction.DryRunOption = "server"
+	previewAction.HideSecret = true
+	return previewAction
+}
+
+// doUpgrade performs the actual Helm upgrade operation
+func (c *Client) doUpgrade(ctx context.Context, opts UpgradeOptions) error {
+	namespace := c.namespaceOrDefault(opts.Namespace)
+	actionConfig, err := c.getActionConfig(namespace)
+	if err != nil {
+		return err
 	}
 
 	// Note: Helm's Upgrade action doesn't support CreateNamespace directly.
@@ -365,32 +407,37 @@ func (c *Client) doUpgrade(ctx context.Context, opts UpgradeOptions, namespace s
 	// For now, we rely on the calling code to handle namespace creation,
 	// or the namespace already existing.
 
+	_, err = c.runUpgrade(ctx, newUpgradeAction(actionConfig, opts, namespace), opts)
+	return err
+}
+
+// runUpgrade loads the chart and runs the prepared action against it.
+func (c *Client) runUpgrade(ctx context.Context, upgradeAction *action.Upgrade, opts UpgradeOptions) (*release.Release, error) {
 	// Locate the chart
 	chartPath, err := upgradeAction.ChartPathOptions.LocateChart(opts.Chart, c.settings)
 	if err != nil {
-		return fmt.Errorf("failed to locate chart: %w", err)
+		return nil, fmt.Errorf("failed to locate chart: %w", err)
 	}
 
 	// Load the chart
 	chart, err := loader.Load(chartPath)
 	if err != nil {
-		return fmt.Errorf("failed to load chart: %w", err)
+		return nil, fmt.Errorf("failed to load chart: %w", err)
 	}
 
 	// Normalize values so chart templates see generic types ([]interface{},
 	// map[string]interface{}) rather than concrete Go types.
 	values, err := normalizeValues(opts.Values)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// Upgrade the release
-	_, err = upgradeAction.RunWithContext(ctx, opts.ReleaseName, chart, values)
+	rel, err := upgradeAction.RunWithContext(ctx, opts.ReleaseName, chart, values)
 	if err != nil {
-		return fmt.Errorf("failed to upgrade release: %w", err)
+		return nil, fmt.Errorf("failed to upgrade release: %w", err)
 	}
 
-	return nil
+	return rel, nil
 }
 
 // Uninstall uninstalls a Helm release
@@ -429,28 +476,13 @@ func (c *Client) List(ctx context.Context, namespace string) ([]Release, error) 
 		namespace = c.namespace
 	}
 
-	var lastErr error
-	delay := retryDelay
-
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			fmt.Printf("  Retrying list (attempt %d/%d) after transient error...\n", attempt+1, maxRetries+1)
-			time.Sleep(delay)
-			delay *= retryBackoff
-		}
-
-		result, err := c.doList(ctx, namespace)
-		if err == nil {
-			return result, nil
-		}
-
-		lastErr = err
-		if !isTransientError(err) {
-			return nil, err
-		}
-	}
-
-	return nil, fmt.Errorf("list failed after %d retries: %w", maxRetries+1, lastErr)
+	var result []Release
+	err := retryTransient("list", func() error {
+		var err error
+		result, err = c.doList(ctx, namespace)
+		return err
+	})
+	return result, err
 }
 
 // doList performs the actual Helm list operation

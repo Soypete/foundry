@@ -57,8 +57,16 @@ func (c *CRDInstaller) DeployConnector(ctx context.Context) error {
 	return nil
 }
 
-// DeployDNSConfig deploys the Tailscale DNSConfig CRD for Magic DNS.
+// DeployDNSConfig deploys a Tailscale DNSConfig so tailnet names resolve from
+// inside the cluster.
+//
+// No-op unless dns_config is enabled: it adds a nameserver to the cluster,
+// which exposing services on the tailnet does not need.
 func (c *CRDInstaller) DeployDNSConfig(ctx context.Context) error {
+	if !c.config.DNSConfig {
+		return nil
+	}
+
 	dnsConfig, err := c.generateDNSConfigManifest()
 	if err != nil {
 		return fmt.Errorf("failed to generate DNSConfig manifest: %w", err)
@@ -83,9 +91,15 @@ func (c *CRDInstaller) generateConnectorManifest() (map[string]interface{}, erro
 	}
 	routes := append([]string(nil), c.config.AdvertiseRoutes...)
 
-	tags := c.config.Tags
-	if len(tags) == 0 {
-		tags = []string{DefaultTag}
+	spec := map[string]interface{}{
+		"subnetRouter": map[string]interface{}{
+			"advertiseRoutes": routes,
+		},
+	}
+	// Without configured tags the operator applies tag:k8s, the same tag it
+	// gives its other proxies, so the tailnet policy already allows it.
+	if len(c.config.Tags) > 0 {
+		spec["tags"] = append([]string(nil), c.config.Tags...)
 	}
 
 	connector := map[string]interface{}{
@@ -95,12 +109,7 @@ func (c *CRDInstaller) generateConnectorManifest() (map[string]interface{}, erro
 			"name":      "foundry-subnet-router",
 			"namespace": DefaultNamespace,
 		},
-		"spec": map[string]interface{}{
-			"tags": tags,
-			"subnetRouter": map[string]interface{}{
-				"advertiseRoutes": routes,
-			},
-		},
+		"spec": spec,
 	}
 
 	return connector, nil

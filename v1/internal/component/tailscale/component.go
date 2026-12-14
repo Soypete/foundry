@@ -11,8 +11,8 @@ import (
 //
 // It exists so dependency resolution and `foundry component list` know about
 // Tailscale. Installation needs Helm, Kubernetes, and OpenBAO clients, which
-// the ComponentConfig map cannot carry, so the install command builds an
-// Installer directly rather than calling Install here.
+// the ComponentConfig map cannot carry, so the install and upgrade commands
+// build an Installer or Upgrader directly rather than calling this type.
 type Component struct{}
 
 // Name returns the component's registry name.
@@ -24,19 +24,19 @@ func (c *Component) Name() string { return "tailscale" }
 // credentials.
 func (c *Component) Dependencies() []string { return []string{"k3s", "openbao"} }
 
-// errNeedsClients reports that this entry point cannot perform the operation.
+// errNeedsClients reports that the registry entry cannot perform the operation.
 func errNeedsClients(op string) error {
-	return fmt.Errorf("tailscale %s requires Helm and Kubernetes clients; run 'foundry component install tailscale'", op)
+	return fmt.Errorf("tailscale %s requires cluster clients, which the component registry does not provide", op)
 }
 
 // Install is not usable through the registry; see the type comment.
 func (c *Component) Install(ctx context.Context, cfg component.ComponentConfig) error {
-	return errNeedsClients("install")
+	return fmt.Errorf("%w; run 'foundry component install tailscale'", errNeedsClients("install"))
 }
 
-// Upgrade converges an existing installation, which Install already does.
+// Upgrade is not usable through the registry; see the type comment.
 func (c *Component) Upgrade(ctx context.Context, cfg component.ComponentConfig) error {
-	return errNeedsClients("upgrade")
+	return fmt.Errorf("%w; run 'foundry component upgrade tailscale --version <version>'", errNeedsClients("upgrade"))
 }
 
 // Status is not available without cluster clients; use

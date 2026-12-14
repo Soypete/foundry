@@ -3,8 +3,6 @@ package component
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 
 	"github.com/catalystcommunity/foundry/v1/internal/component/tailscale"
 	"github.com/catalystcommunity/foundry/v1/internal/config"
@@ -44,14 +42,9 @@ func runTailscaleHealth(ctx context.Context, cmd *cli.Command) error {
 		return fmt.Errorf("failed to load stack config: %w", err)
 	}
 
-	configDir, err := config.GetConfigDir()
+	kubeconfigBytes, err := readKubeconfig()
 	if err != nil {
-		return fmt.Errorf("failed to get config directory: %w", err)
-	}
-	kubeconfigPath := filepath.Join(configDir, "kubeconfig")
-	kubeconfigBytes, err := os.ReadFile(kubeconfigPath)
-	if err != nil {
-		return fmt.Errorf("kubeconfig not found at %s: %w\n\nHint: install K3s first", kubeconfigPath, err)
+		return err
 	}
 
 	helmClient, err := helm.NewClient(kubeconfigBytes, tailscale.DefaultNamespace)

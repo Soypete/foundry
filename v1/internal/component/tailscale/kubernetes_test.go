@@ -83,6 +83,21 @@ func TestEnsureSecret(t *testing.T) {
 		assert.Equal(t, "new-id", secret.StringData[ClientIDKey])
 	})
 
+	// A release that drops its credential values drops the chart's secret too,
+	// and Helm deletes it unless the live object says to keep it.
+	t.Run("marks an existing chart-owned secret for Helm to keep", func(t *testing.T) {
+		adapter := newTestAdapter(t, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: OAuthSecretName, Namespace: DefaultNamespace,
+			Labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+		}})
+		require.NoError(t, adapter.EnsureSecret(context.Background(), DefaultNamespace, OAuthSecretName, data))
+
+		secret, err := adapter.clientset.CoreV1().Secrets(DefaultNamespace).
+			Get(context.Background(), OAuthSecretName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "keep", secret.Annotations["helm.sh/resource-policy"])
+	})
+
 	t.Run("tolerates a pre-existing namespace", func(t *testing.T) {
 		adapter := newTestAdapter(t, &corev1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{Name: DefaultNamespace},

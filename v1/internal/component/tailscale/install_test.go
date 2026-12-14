@@ -96,13 +96,44 @@ func TestNewInstaller(t *testing.T) {
 	}
 }
 
-func TestNewInstallerAppliesDefaults(t *testing.T) {
-	cfg := validConfig()
-	_, _, _ = newTestInstaller(t, cfg, &mockHelmClient{})
+// TestInstallLeavesChartDefaultsAlone guards against restating chart defaults:
+// an image or tag invented here would override the chart's and, for tags, name
+// one the tailnet policy does not define.
+func TestInstallLeavesChartDefaultsAlone(t *testing.T) {
+	helmClient := &mockHelmClient{}
+	installer, _, _ := newTestInstaller(t, validConfig(), helmClient)
+	require.NoError(t, installer.Install(context.Background()))
 
-	require.NotNil(t, cfg.OperatorImage)
-	assert.Equal(t, "tailscale/operator:latest", *cfg.OperatorImage)
-	assert.Equal(t, []string{DefaultTag}, cfg.Tags)
+	require.Len(t, helmClient.installCalls, 1)
+	assert.Empty(t, helmClient.installCalls[0].Values)
+	assert.Empty(t, helmClient.installCalls[0].Version)
+}
+
+func TestInstallPassesVersion(t *testing.T) {
+	t.Run("fresh install", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Version = "1.106.5"
+		helmClient := &mockHelmClient{}
+		installer, _, _ := newTestInstaller(t, cfg, helmClient)
+		require.NoError(t, installer.Install(context.Background()))
+
+		require.Len(t, helmClient.installCalls, 1)
+		assert.Equal(t, "1.106.5", helmClient.installCalls[0].Version)
+	})
+
+	t.Run("existing release", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Version = "1.106.5"
+		helmClient := &mockHelmClient{releases: deployedRelease()}
+		installer, _, _ := newTestInstaller(t, cfg, helmClient)
+		require.NoError(t, installer.Install(context.Background()))
+
+		require.Len(t, helmClient.upgradeCalls, 1)
+		assert.Equal(t, "1.106.5", helmClient.upgradeCalls[0].Version)
+		assert.True(t, helmClient.upgradeCalls[0].DisableRetry)
+		assert.Equal(t, helm.ValuesReset, helmClient.upgradeCalls[0].ValuesPolicy,
+			"settings removed from stack.yaml must stop applying")
+	})
 }
 
 func TestInstall(t *testing.T) {
@@ -131,13 +162,22 @@ func TestInstall(t *testing.T) {
 		assert.NotContains(t, rendered, "synthetic-client-id")
 	})
 
-	t.Run("installs the operator and applies DNSConfig", func(t *testing.T) {
+	t.Run("installs only the operator by default", func(t *testing.T) {
 		helmClient := &mockHelmClient{}
 		installer, k8sClient, _ := newTestInstaller(t, validConfig(), helmClient)
 		require.NoError(t, installer.Install(context.Background()))
 
 		assert.Len(t, helmClient.repoAddCalls, 1)
 		assert.Len(t, helmClient.installCalls, 1)
+		assert.Empty(t, k8sClient.manifestsApplied)
+	})
+
+	t.Run("applies DNSConfig when enabled", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.DNSConfig = true
+		installer, k8sClient, _ := newTestInstaller(t, cfg, &mockHelmClient{})
+		require.NoError(t, installer.Install(context.Background()))
+
 		require.Len(t, k8sClient.manifestsApplied, 1)
 		assert.Equal(t, "DNSConfig", k8sClient.manifestsApplied[0]["kind"])
 	})
@@ -165,8 +205,7 @@ func TestInstall(t *testing.T) {
 		for _, m := range k8sClient.manifestsApplied {
 			kinds = append(kinds, m["kind"].(string))
 		}
-		assert.Contains(t, kinds, "Connector")
-		assert.Contains(t, kinds, "DNSConfig")
+		assert.Equal(t, []string{"Connector"}, kinds)
 	})
 
 	// The live operator was installed outside Foundry, so the command must
@@ -185,8 +224,10 @@ func TestInstall(t *testing.T) {
 
 	// A second run must converge with no error and no duplicate resources.
 	t.Run("is idempotent", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.DNSConfig = true
 		helmClient := &mockHelmClient{}
-		installer, k8sClient, secrets := newTestInstaller(t, validConfig(), helmClient)
+		installer, k8sClient, secrets := newTestInstaller(t, cfg, helmClient)
 
 		require.NoError(t, installer.Install(context.Background()))
 		// Simulate the release now existing, as it would on a real second run.

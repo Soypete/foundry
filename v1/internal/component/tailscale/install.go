@@ -10,10 +10,6 @@ const (
 	// DefaultNamespace is the namespace where Tailscale operator will be installed
 	DefaultNamespace = "tailscale"
 
-	// DefaultTag is the ACL tag applied to operator-managed devices when the
-	// config does not specify any.
-	DefaultTag = "tag:k8s-foundry"
-
 	// OAuthSecretName is the Kubernetes secret holding the operator's OAuth
 	// client credentials.
 	OAuthSecretName = "operator-oauth"
@@ -60,7 +56,6 @@ func NewInstaller(helmInstaller *HelmInstaller, crdInstaller *CRDInstaller, secr
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
-	cfg.SetDefaults()
 
 	return &Installer{
 		helm:    helmInstaller,
@@ -96,7 +91,7 @@ func (i *Installer) Install(ctx context.Context) error {
 		return fmt.Errorf("failed to install Tailscale operator: %w", err)
 	}
 
-	// Step 4: DNSConfig, so tailnet names resolve inside the cluster.
+	// Step 4: DNSConfig, only when enabled in the config.
 	if err := i.crds.DeployDNSConfig(ctx); err != nil {
 		return fmt.Errorf("failed to deploy DNSConfig: %w", err)
 	}

@@ -185,21 +185,28 @@ func runInstall(ctx context.Context, cmd *cli.Command) error {
 	return installSSHComponent(ctx, cmd, name, stackConfig, dryRun, version)
 }
 
+// readKubeconfig reads the cluster kubeconfig from the Foundry config directory.
+func readKubeconfig() ([]byte, error) {
+	configDir, err := config.GetConfigDir()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get config directory: %w", err)
+	}
+	kubeconfigPath := filepath.Join(configDir, "kubeconfig")
+
+	kubeconfigBytes, err := os.ReadFile(kubeconfigPath)
+	if err != nil {
+		return nil, fmt.Errorf("kubeconfig not found at %s: %w\n\nHint: Install K3s first with 'foundry stack install' or 'foundry component install k3s'", kubeconfigPath, err)
+	}
+	return kubeconfigBytes, nil
+}
+
 // installK8sComponent installs a Kubernetes-based component using kubeconfig
 func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, stackConfig *config.Config, dryRun bool, version string) error {
 	fmt.Printf("Installing Kubernetes component: %s\n", name)
 
-	// Get kubeconfig path
-	configDir, err := config.GetConfigDir()
+	kubeconfigBytes, err := readKubeconfig()
 	if err != nil {
-		return fmt.Errorf("failed to get config directory: %w", err)
-	}
-	kubeconfigPath := filepath.Join(configDir, "kubeconfig")
-
-	// Verify kubeconfig exists
-	kubeconfigBytes, err := os.ReadFile(kubeconfigPath)
-	if err != nil {
-		return fmt.Errorf("kubeconfig not found at %s: %w\n\nHint: Install K3s first with 'foundry stack install' or 'foundry component install k3s'", kubeconfigPath, err)
+		return err
 	}
 
 	if dryRun {
@@ -237,7 +244,7 @@ func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, sta
 	// it needs OpenBAO for its OAuth credentials in addition to Helm and
 	// Kubernetes, and it writes back to the stack config.
 	if name == "tailscale" {
-		return installTailscaleComponent(ctx, cmd, stackConfig, helmClient, k8sClient)
+		return installTailscaleComponent(ctx, cmd, stackConfig, helmClient, k8sClient, version)
 	}
 
 	// Create component-specific instance with clients and install
@@ -831,8 +838,8 @@ func installK3sComponent(ctx context.Context, stackConfig *config.Config, connec
 // The API VIP is deliberately not passed anywhere in this path: it is internal
 // to the cluster data plane, and advertising it on the tailnet is the topology
 // this work removed.
-func installTailscaleComponent(ctx context.Context, cmd *cli.Command, stackConfig *config.Config, helmClient *helm.Client, k8sClient *k8s.Client) error {
-	tsCfg, err := buildTailscaleConfig(ctx, cmd, stackConfig)
+func installTailscaleComponent(ctx context.Context, cmd *cli.Command, stackConfig *config.Config, helmClient *helm.Client, k8sClient *k8s.Client, version string) error {
+	tsCfg, err := buildTailscaleConfig(ctx, cmd, stackConfig, version)
 	if err != nil {
 		return err
 	}
@@ -885,13 +892,9 @@ func installTailscaleComponent(ctx context.Context, cmd *cli.Command, stackConfi
 // When credentials are supplied literally in stack.yaml they are written to
 // OpenBAO and the config is rewritten to reference them, so plaintext
 // credentials do not persist in the file.
-func buildTailscaleConfig(ctx context.Context, cmd *cli.Command, stackConfig *config.Config) (*tailscale.Config, error) {
-	compCfg := component.ComponentConfig{}
-	if comp, ok := stackConfig.Components["tailscale"]; ok {
-		for k, v := range comp.Config {
-			compCfg[k] = v
-		}
-	}
+func buildTailscaleConfig(ctx context.Context, cmd *cli.Command, stackConfig *config.Config, version string) (*tailscale.Config, error) {
+	comp := stackConfig.Components["tailscale"]
+	compCfg := component.ComponentConfig(comp.Config)
 
 	openbaoClient, err := createOpenBAOClient(stackConfig)
 	if err != nil {
@@ -919,9 +922,21 @@ func buildTailscaleConfig(ctx context.Context, cmd *cli.Command, stackConfig *co
 		}
 	}
 
+	return newTailscaleConfig(comp, clientID, clientSecret, version)
+}
+
+// newTailscaleConfig maps the stack.yaml component settings and resolved
+// credentials onto the Tailscale config. A non-empty version, from the command
+// line, takes precedence over the one in stack.yaml.
+func newTailscaleConfig(comp config.ComponentConfig, clientID, clientSecret, version string) (*tailscale.Config, error) {
+	compCfg := component.ComponentConfig(comp.Config)
 	cfg := &tailscale.Config{
 		OAuthClientID:     &clientID,
 		OAuthClientSecret: &clientSecret,
+		Version:           version,
+	}
+	if cfg.Version == "" && comp.Version != nil {
+		cfg.Version = *comp.Version
 	}
 	if image, ok := compCfg.GetString("operator_image"); ok && image != "" {
 		cfg.OperatorImage = &image
@@ -931,6 +946,13 @@ func buildTailscaleConfig(ctx context.Context, cmd *cli.Command, stackConfig *co
 	}
 	if routes, ok := compCfg.GetStringSlice("advertise_routes"); ok {
 		cfg.AdvertiseRoutes = routes
+	}
+	if raw, present := compCfg["dns_config"]; present {
+		enabled, ok := compCfg.GetBool("dns_config")
+		if !ok {
+			return nil, fmt.Errorf("components.tailscale.dns_config must be true or false, got %v", raw)
+		}
+		cfg.DNSConfig = enabled
 	}
 
 	return cfg, nil

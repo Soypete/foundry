@@ -81,17 +81,25 @@ components:
   #   # reference them, so plaintext does not persist.
   #   oauth_client_id: ${secret:tailscale:client_id}
   #   oauth_client_secret: ${secret:tailscale:client_secret}
-  #   # Optional: pin the operator image
-  #   # operator_image: tailscale/operator:v1.98.9
-  #   # Optional: ACL tags for operator-managed devices (default: ["tag:k8s-foundry"])
+  #   # Optional: operator chart version (default: newest; --version wins)
+  #   # version: 1.106.5
+  #   # Optional: override the operator image (default: matches the chart version).
+  #   # 'component upgrade' refuses to run while a release pins an image tag.
+  #   # operator_image: tailscale/k8s-operator:v1.106.5
+  #   # Optional: ACL tags for the operator and any Connector. They must match the
+  #   # OAuth client's tags, and the tailnet policy must let the operator own them
+  #   # (default: tag:k8s-operator for the operator, tag:k8s for a Connector).
   #   # tags:
-  #   #   - tag:k8s-foundry
+  #   #   - tag:k8s-operator
   #   # Optional: subnet routes to advertise on the tailnet.
   #   # Only for reaching a non-cluster network through the cluster. NEVER list
   #   # pod, Service, or API VIP ranges here - those stay internal to the cluster.
   #   # With no routes set, no Connector is created, which is the right default.
   #   # advertise_routes:
   #   #   - 172.16.5.0/24
+  #   # Optional: deploy a nameserver so pods can resolve tailnet names
+  #   # (default: false; exposing services does not need it)
+  #   # dns_config: true
 
   # grafana:
   #   # Grafana alerting, passed through to Grafana's native file-based provisioning

@@ -434,9 +434,9 @@ Individual services: OpenBAO, Zot, Grafana, K3s, etc.
 foundry component install <name> [--version X] [--dry-run]
   # Install a single component
 
-foundry component upgrade <name> [--dry-run]
-  # Upgrade component to version in config
-  # Checks current version, prompts for confirmation
+foundry component upgrade <name> --version X [--dry-run]
+  # Upgrade an installed component, keeping its current settings
+  # Only tailscale is supported so far
 
 foundry component status <name>
   # Query component health and version

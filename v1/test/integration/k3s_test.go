@@ -31,7 +31,7 @@ func TestK3sIntegration(t *testing.T) {
 	clusterName := fmt.Sprintf("foundry-test-%d", time.Now().Unix())
 
 	// Create Kind provider
-	provider := cluster.NewProvider()
+	provider := newKindProvider()
 
 	// Start OpenBAO container for kubeconfig storage tests
 	openbaoContainer, apiURL, rootToken, err := startOpenBAOContainer(ctx, t)
