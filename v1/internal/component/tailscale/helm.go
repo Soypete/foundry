@@ -134,13 +134,47 @@ func (h *HelmInstaller) releaseExists(ctx context.Context) bool {
 }
 
 // ReleaseStatus returns the operator release's Helm status and whether it
-// exists. Used by the health command.
+// exists.
 func (h *HelmInstaller) ReleaseStatus(ctx context.Context) (string, bool, error) {
-	rel, err := h.findRelease(ctx)
-	if err != nil || rel == nil {
+	info, err := h.ReleaseInfo(ctx)
+	if err != nil || info == nil {
 		return "", false, err
 	}
-	return rel.Status, true, nil
+	return info.Status, true, nil
+}
+
+// ReleaseInfo describes the installed operator release for the health command.
+type ReleaseInfo struct {
+	// Status is the Helm release status (e.g. "deployed").
+	Status string
+
+	// Version is the operator version the release deploys (e.g. "1.106.5"),
+	// empty when the release does not record one.
+	Version string
+}
+
+// ReleaseInfo returns the operator release's status and version, or nil when
+// the release is not installed.
+func (h *HelmInstaller) ReleaseInfo(ctx context.Context) (*ReleaseInfo, error) {
+	rel, err := h.findRelease(ctx)
+	if err != nil || rel == nil {
+		return nil, err
+	}
+	return &ReleaseInfo{Status: rel.Status, Version: operatorVersion(rel)}, nil
+}
+
+// operatorVersion reads the operator version from a release: the chart's app
+// version, or failing that the chart version. Tailscale ships both with the
+// same number, so either names the operator the chart deploys. An image pinned
+// with operator_image may differ; upgrade refuses releases that pin one.
+func operatorVersion(rel *helm.Release) string {
+	if v := strings.TrimPrefix(strings.TrimSpace(rel.AppVersion), "v"); v != "" {
+		return v
+	}
+	if v, ok := strings.CutPrefix(rel.Chart, OperatorChartName+"-"); ok {
+		return v
+	}
+	return ""
 }
 
 // findRelease returns the operator's Helm release, or nil when there is none.
