@@ -328,3 +328,36 @@ func TestHealthCheckPropagatesAddressState(t *testing.T) {
 		})
 	}
 }
+
+func TestHealthCheckReportsOperatorVersion(t *testing.T) {
+	release := func(chart, appVersion string) []helm.Release {
+		return []helm.Release{{Name: OperatorReleaseName, Namespace: DefaultNamespace, Status: "deployed",
+			Chart: chart, AppVersion: appVersion}}
+	}
+	tests := []struct {
+		name     string
+		releases []helm.Release
+		want     string
+	}{
+		{"app version, v prefix dropped", release("tailscale-operator-1.106.5", "v1.106.5"), "1.106.5"},
+		{"falls back to the chart version", release("tailscale-operator-1.98.9", ""), "1.98.9"},
+		{"unknown when the release records neither", release("", ""), ""},
+		{"unknown for a chart that is not the operator's", release("other-chart-2.0.0", ""), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checker := newHealthChecker(t, &mockHelmClient{releases: tt.releases}, &fakeIngressLister{address: "100.90.1.5"})
+			health, err := checker.Check(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, health.OperatorVersion)
+		})
+	}
+}
+
+func TestHealthSummaryShowsVersion(t *testing.T) {
+	h := Health{Installed: true, ReleaseStatus: "deployed", OperatorVersion: "1.106.5", OperatorAddress: "100.90.1.5"}
+	assert.Equal(t, "operator deployed (1.106.5) at 100.90.1.5; 0/0 ingress ready", h.Summary())
+
+	h.OperatorVersion = ""
+	assert.Equal(t, "operator deployed at 100.90.1.5; 0/0 ingress ready", h.Summary())
+}

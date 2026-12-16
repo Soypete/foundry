@@ -125,6 +125,10 @@ type Health struct {
 	// ReleaseStatus is the Helm release status (e.g. "deployed").
 	ReleaseStatus string
 
+	// OperatorVersion is the operator version the release deploys
+	// (e.g. "1.106.5"), empty when unknown.
+	OperatorVersion string
+
 	// OperatorAddress is the operator's tailnet address, empty when unknown.
 	OperatorAddress string
 
@@ -167,8 +171,12 @@ func (h Health) Summary() string {
 			ready++
 		}
 	}
-	return fmt.Sprintf("operator %s at %s; %d/%d ingress ready",
-		h.ReleaseStatus, h.AddressDescription(), ready, len(h.Ingresses))
+	operator := "operator " + h.ReleaseStatus
+	if h.OperatorVersion != "" {
+		operator += " (" + h.OperatorVersion + ")"
+	}
+	return fmt.Sprintf("%s at %s; %d/%d ingress ready",
+		operator, h.AddressDescription(), ready, len(h.Ingresses))
 }
 
 // AddressDescription renders the operator's tailnet address, or why there is

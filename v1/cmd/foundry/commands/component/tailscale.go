@@ -111,6 +111,11 @@ func printTailscaleHealth(health *tailscale.Health) {
 	}
 
 	fmt.Printf("  Operator:  %s\n", health.ReleaseStatus)
+	version := health.OperatorVersion
+	if version == "" {
+		version = "unknown"
+	}
+	fmt.Printf("  Version:   %s\n", version)
 	fmt.Printf("  Address:   %s\n", health.AddressDescription())
 
 	// An empty address has two very different causes; say what to do about each.

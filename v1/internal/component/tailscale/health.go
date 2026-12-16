@@ -44,15 +44,15 @@ func NewHealthChecker(helmInstaller *HelmInstaller, ingress IngressLister) (*Hea
 // lookups would be meaningless, and reporting "not installed" is more useful
 // than a list of lookup failures.
 func (h *HealthChecker) Check(ctx context.Context) (*Health, error) {
-	status, installed, err := h.helm.ReleaseStatus(ctx)
+	release, err := h.helm.ReleaseInfo(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read operator release status: %w", err)
 	}
-
-	health := &Health{Installed: installed, ReleaseStatus: status}
-	if !installed {
-		return health, nil
+	if release == nil {
+		return &Health{}, nil
 	}
+
+	health := &Health{Installed: true, ReleaseStatus: release.Status, OperatorVersion: release.Version}
 
 	// A missing address is a reportable state, not a failure: the operator may
 	// still be registering with the tailnet.
