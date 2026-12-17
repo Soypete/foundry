@@ -16,23 +16,15 @@ type KubeconfigClient interface {
 // ClientEndpoint returns the address remote clients should use to reach the
 // Kubernetes API for a given control plane host.
 //
-// A configured Tailscale address wins: the API VIP is internal to the cluster
-// data plane and is deliberately not routable on the tailnet, so a kubeconfig
-// pointing at it only works from the LAN. The Tailscale address is added to the
-// API certificate SANs during provisioning, so it is a valid endpoint.
-//
-// Falls back to the VIP, and then to the node's own address. The last fallback
-// matters for a single control plane cluster, where no VIP is deployed because
-// a floating address with nothing to float between provides no failover: the
-// node address is then the only endpoint there is.
-func ClientEndpoint(tailscaleAddress, vip, nodeIP string) string {
+// A configured Tailscale address wins, so a kubeconfig works from anywhere on
+// the tailnet without depending on a route to the API VIP. The Tailscale
+// address is added to the API certificate SANs during provisioning, so it is a
+// valid endpoint. Otherwise the API VIP is the endpoint.
+func ClientEndpoint(tailscaleAddress, vip string) string {
 	if tailscaleAddress != "" {
 		return tailscaleAddress
 	}
-	if vip != "" {
-		return vip
-	}
-	return nodeIP
+	return vip
 }
 
 // RetrieveKubeconfig retrieves the kubeconfig from a K3s control plane node

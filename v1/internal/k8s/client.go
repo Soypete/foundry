@@ -2,15 +2,18 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -24,6 +27,13 @@ type Client struct {
 	dynamicClient dynamic.Interface
 	config        *rest.Config
 }
+
+const (
+	// ARM64ArchitectureTaintKey identifies nodes that require explicit ARM64
+	// workload support.
+	ARM64ArchitectureTaintKey = "foundry.catalystcommunity.org/arch"
+	ARM64ArchitectureValue    = "arm64"
+)
 
 // SecretResolver defines the interface for resolving secrets from OpenBAO
 type SecretResolver interface {
@@ -133,6 +143,59 @@ func (c *Client) GetNodes(ctx context.Context) ([]*Node, error) {
 	return nodes, nil
 }
 
+// EnsureARM64NodeTaints adds the Foundry architecture taint to all ARM64
+// nodes. It returns the number of nodes that it changed.
+func (c *Client) EnsureARM64NodeTaints(ctx context.Context) (int, error) {
+	nodeList, err := c.clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return 0, fmt.Errorf("failed to list nodes: %w", err)
+	}
+
+	updated := 0
+	for i := range nodeList.Items {
+		node := &nodeList.Items[i]
+		if node.Labels[corev1.LabelArchStable] != ARM64ArchitectureValue {
+			continue
+		}
+
+		desired := corev1.Taint{
+			Key:    ARM64ArchitectureTaintKey,
+			Value:  ARM64ArchitectureValue,
+			Effect: corev1.TaintEffectNoSchedule,
+		}
+		changed := false
+		found := false
+		taints := make([]corev1.Taint, 0, len(node.Spec.Taints)+1)
+		for _, taint := range node.Spec.Taints {
+			if taint.Key != ARM64ArchitectureTaintKey {
+				taints = append(taints, taint)
+				continue
+			}
+			if !found && taint.Value == desired.Value && taint.Effect == desired.Effect {
+				taints = append(taints, taint)
+				found = true
+				continue
+			}
+			changed = true
+		}
+		if !found {
+			taints = append(taints, desired)
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+
+		node.Spec.Taints = taints
+		if _, err := c.clientset.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{}); err != nil {
+			return updated, fmt.Errorf("failed to update taints on node %s: %w", node.Name, err)
+		}
+		updated++
+	}
+
+	return updated, nil
+}
+
 // GetPods retrieves all pods in the specified namespace
 // If namespace is empty, retrieves pods from all namespaces
 func (c *Client) GetPods(ctx context.Context, namespace string) ([]*Pod, error) {
@@ -189,8 +252,8 @@ func (c *Client) CreateNamespace(ctx context.Context, name string) error {
 	return nil
 }
 
-// ApplyManifest applies a YAML manifest to the cluster
-// This supports single resources or multi-document YAML (separated by ---)
+// ApplyManifest reconciles a YAML manifest with the cluster by using
+// server-side apply. It supports one resource or multiple YAML documents.
 func (c *Client) ApplyManifest(ctx context.Context, manifest string) error {
 	if manifest == "" {
 		return fmt.Errorf("manifest is empty")
@@ -210,6 +273,52 @@ func (c *Client) ApplyManifest(ctx context.Context, manifest string) error {
 		}
 	}
 
+	return nil
+}
+
+// MergePatchResource applies a JSON merge patch to a Kubernetes resource.
+func (c *Client) MergePatchResource(ctx context.Context, gvr schema.GroupVersionResource, namespace, name string, patch []byte) error {
+	if name == "" {
+		return fmt.Errorf("resource name is empty")
+	}
+	if len(patch) == 0 {
+		return fmt.Errorf("resource patch is empty")
+	}
+
+	resource := c.dynamicClient.Resource(gvr)
+	var err error
+	if namespace == "" {
+		_, err = resource.Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+	} else {
+		_, err = resource.Namespace(namespace).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+	}
+	if err != nil {
+		return fmt.Errorf("failed to patch resource %s/%s: %w", gvr.Resource, name, err)
+	}
+
+	return nil
+}
+
+// DeleteResource deletes one dynamic resource. A missing resource is already
+// in the requested state and does not cause an error.
+func (c *Client) DeleteResource(ctx context.Context, gvr schema.GroupVersionResource, namespace, name string) error {
+	if name == "" {
+		return fmt.Errorf("resource name is empty")
+	}
+
+	resource := c.dynamicClient.Resource(gvr)
+	var err error
+	if namespace == "" {
+		err = resource.Delete(ctx, name, metav1.DeleteOptions{})
+	} else {
+		err = resource.Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+	}
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to delete resource %s/%s: %w", gvr.Resource, name, err)
+	}
 	return nil
 }
 
@@ -243,25 +352,31 @@ func (c *Client) applySingleManifest(ctx context.Context, manifest string) error
 		namespace = metav1.NamespaceDefault
 	}
 
-	// Try to create the resource first
-	var err error
-	if isClusterScoped {
-		_, err = c.dynamicClient.Resource(gvr).Create(ctx, &obj, metav1.CreateOptions{})
-		if err != nil && strings.Contains(err.Error(), "already exists") {
-			// Resource exists - for idempotency, just return success
-			// (we could fetch and update, but for issuers/certs that's usually not needed)
-			return nil
-		}
-	} else {
-		_, err = c.dynamicClient.Resource(gvr).Namespace(namespace).Create(ctx, &obj, metav1.CreateOptions{})
-		if err != nil && strings.Contains(err.Error(), "already exists") {
-			// Resource exists - for idempotency, just return success
-			return nil
-		}
+	if obj.GetName() == "" {
+		return fmt.Errorf("manifest missing metadata.name")
 	}
 
+	data, err := json.Marshal(obj.Object)
 	if err != nil {
-		return fmt.Errorf("failed to apply manifest (kind=%s, name=%s): %w", gvk.Kind, obj.GetName(), err)
+		return fmt.Errorf("failed to marshal manifest (kind=%s, name=%s): %w", gvk.Kind, obj.GetName(), err)
+	}
+	force := true
+	patchOptions := metav1.PatchOptions{
+		FieldManager: "foundry",
+		Force:        &force,
+	}
+
+	// Server-side apply creates missing resources and reconciles existing ones
+	// without deleting fields that other controllers own.
+	var applyErr error
+	if isClusterScoped {
+		_, applyErr = c.dynamicClient.Resource(gvr).Patch(ctx, obj.GetName(), types.ApplyPatchType, data, patchOptions)
+	} else {
+		_, applyErr = c.dynamicClient.Resource(gvr).Namespace(namespace).Patch(ctx, obj.GetName(), types.ApplyPatchType, data, patchOptions)
+	}
+
+	if applyErr != nil {
+		return fmt.Errorf("failed to apply manifest (kind=%s, name=%s): %w", gvk.Kind, obj.GetName(), applyErr)
 	}
 
 	return nil

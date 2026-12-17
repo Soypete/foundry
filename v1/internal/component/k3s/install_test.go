@@ -8,7 +8,6 @@ import (
 
 	"github.com/catalystcommunity/foundry/v1/internal/ssh"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // mockInstallSSHExecutor is a mock for install tests
@@ -17,6 +16,10 @@ type mockInstallSSHExecutor struct {
 }
 
 func (m *mockInstallSSHExecutor) Exec(command string) (*ssh.ExecResult, error) {
+	// Default: the memory cgroup preflight passes (host has the controller)
+	if strings.Contains(command, "cgroup.controllers") {
+		return &ssh.ExecResult{Stdout: "ok", ExitCode: 0}, nil
+	}
 	if m.execFunc != nil {
 		return m.execFunc(command)
 	}
@@ -194,6 +197,136 @@ func TestInstallControlPlane(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetInstalledVersion(t *testing.T) {
+	tests := []struct {
+		name    string
+		result  *ssh.ExecResult
+		want    string
+		wantErr bool
+	}{
+		{
+			name:   "standard output",
+			result: &ssh.ExecResult{ExitCode: 0, Stdout: "k3s version v1.34.3+k3s1 (abcdef12)\ngo version go1.24.6"},
+			want:   "v1.34.3+k3s1",
+		},
+		{
+			name:    "command failure",
+			result:  &ssh.ExecResult{ExitCode: 1, Stderr: "not found"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid output",
+			result:  &ssh.ExecResult{ExitCode: 0, Stdout: "unknown"},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			executor := &mockInstallSSHExecutor{execFunc: func(string) (*ssh.ExecResult, error) {
+				return tt.result, nil
+			}}
+			got, err := GetInstalledVersion(executor)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestUpgradeControlPlaneRunsVersionedInstaller(t *testing.T) {
+	installerRan := false
+	executor := &mockInstallSSHExecutor{execFunc: func(command string) (*ssh.ExecResult, error) {
+		switch {
+		case strings.Contains(command, "systemctl is-active k3s"):
+			return &ssh.ExecResult{ExitCode: 0, Stdout: "active"}, nil
+		case command == "k3s --version":
+			return &ssh.ExecResult{ExitCode: 0, Stdout: "k3s version v1.33.8+k3s1"}, nil
+		case strings.Contains(command, "curl -sfL https://get.k3s.io"):
+			installerRan = true
+			assert.Contains(t, command, "INSTALL_K3S_VERSION=v1.34.3+k3s1")
+			return &ssh.ExecResult{ExitCode: 0}, nil
+		case strings.Contains(command, "k3s kubectl get nodes"):
+			return &ssh.ExecResult{ExitCode: 0, Stdout: "node1 Ready"}, nil
+		default:
+			return &ssh.ExecResult{ExitCode: 0}, nil
+		}
+	}}
+
+	err := UpgradeControlPlane(context.Background(), executor, &Config{
+		Version:      "v1.34.3+k3s1",
+		VIP:          "192.168.1.100",
+		Interface:    "eth0",
+		ClusterInit:  true,
+		ClusterToken: "test-token",
+	})
+
+	assert.NoError(t, err)
+	assert.True(t, installerRan)
+}
+
+func TestUpgradeControlPlaneRunsEveryMinorInOrder(t *testing.T) {
+	var installers []string
+	executor := &mockInstallSSHExecutor{execFunc: func(command string) (*ssh.ExecResult, error) {
+		switch {
+		case strings.Contains(command, "systemctl is-active k3s"):
+			return &ssh.ExecResult{ExitCode: 0, Stdout: "active"}, nil
+		case command == "k3s --version":
+			return &ssh.ExecResult{ExitCode: 0, Stdout: "k3s version v1.34.3+k3s1"}, nil
+		case strings.Contains(command, "curl -sfL https://get.k3s.io"):
+			installers = append(installers, command)
+			return &ssh.ExecResult{ExitCode: 0}, nil
+		case strings.Contains(command, "k3s kubectl get nodes"):
+			return &ssh.ExecResult{ExitCode: 0, Stdout: "node1 Ready"}, nil
+		default:
+			return &ssh.ExecResult{ExitCode: 0}, nil
+		}
+	}}
+
+	err := UpgradeControlPlane(context.Background(), executor, &Config{
+		Version:      "v1.36.3+k3s1",
+		VIP:          "192.168.1.100",
+		Interface:    "eth0",
+		ClusterInit:  true,
+		ClusterToken: "test-token",
+	})
+
+	assert.NoError(t, err)
+	if !assert.Len(t, installers, 2) {
+		return
+	}
+	assert.Contains(t, installers[0], "INSTALL_K3S_CHANNEL=v1.35")
+	assert.Contains(t, installers[1], "INSTALL_K3S_VERSION=v1.36.3+k3s1")
+}
+
+func TestUpgradeControlPlaneReturnsInstallerError(t *testing.T) {
+	executor := &mockInstallSSHExecutor{execFunc: func(command string) (*ssh.ExecResult, error) {
+		if strings.Contains(command, "systemctl is-active k3s") {
+			return &ssh.ExecResult{ExitCode: 0, Stdout: "active"}, nil
+		}
+		if command == "k3s --version" {
+			return &ssh.ExecResult{ExitCode: 0, Stdout: "k3s version v1.34.2+k3s1"}, nil
+		}
+		if strings.Contains(command, "curl -sfL https://get.k3s.io") {
+			return &ssh.ExecResult{ExitCode: 1, Stderr: "upgrade failed"}, nil
+		}
+		return &ssh.ExecResult{ExitCode: 0}, nil
+	}}
+
+	err := UpgradeControlPlane(context.Background(), executor, &Config{
+		VIP:          "192.168.1.100",
+		Interface:    "eth0",
+		ClusterInit:  true,
+		ClusterToken: "test-token",
+	})
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "K3s upgrade failed")
 }
 
 func TestConfigureDNS(t *testing.T) {
@@ -498,247 +631,4 @@ func TestWaitForKubeVIPReady(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestUpdateK3sConfig(t *testing.T) {
-	tests := []struct {
-		name    string
-		cfg     *Config
-		exec    func(command string) (*ssh.ExecResult, error)
-		wantErr bool
-		errMsg  string
-	}{
-		{
-			name: "k3s not installed returns error",
-			cfg:  &Config{},
-			exec: func(command string) (*ssh.ExecResult, error) {
-				if strings.Contains(command, "systemctl is-active k3s") {
-					return &ssh.ExecResult{ExitCode: 3, Stdout: "inactive"}, nil
-				}
-				return &ssh.ExecResult{ExitCode: 0}, nil
-			},
-			wantErr: true,
-			errMsg:  "k3s is not installed",
-		},
-		{
-			name: "successful update with registry config",
-			cfg: &Config{
-				RegistryConfig: "mirrors:\n  docker.io:\n    endpoint:\n      - http://zot:5000",
-			},
-			exec: func(command string) (*ssh.ExecResult, error) {
-				if strings.Contains(command, "systemctl is-active k3s") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: "active"}, nil
-				}
-				if strings.Contains(command, "cat /etc/rancher/k3s/registries.yaml") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: "mirrors:\n  docker.io:\n    endpoint:\n      - http://other:5000"}, nil
-				}
-				if strings.Contains(command, "/etc/rancher/k3s/registries.yaml") {
-					assert.Contains(t, command, "docker.io")
-					assert.Contains(t, command, "http://zot:5000")
-					return &ssh.ExecResult{ExitCode: 0}, nil
-				}
-				if strings.Contains(command, "systemctl restart k3s") {
-					return &ssh.ExecResult{ExitCode: 0}, nil
-				}
-				if strings.Contains(command, "k3s kubectl get nodes") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: "node1   Ready"}, nil
-				}
-				return &ssh.ExecResult{ExitCode: 0}, nil
-			},
-			wantErr: false,
-		},
-		{
-			name: "idempotent - no changes when config unchanged",
-			cfg: &Config{
-				RegistryConfig: "mirrors:\n  docker.io:\n    endpoint:\n      - http://zot:5000",
-			},
-			exec: func(command string) (*ssh.ExecResult, error) {
-				if strings.Contains(command, "systemctl is-active k3s") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: "active"}, nil
-				}
-				if strings.Contains(command, "cat /etc/rancher/k3s/registries.yaml") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: "mirrors:\n  docker.io:\n    endpoint:\n      - http://zot:5000"}, nil
-				}
-				if strings.Contains(command, "systemctl restart k3s") {
-					return &ssh.ExecResult{ExitCode: 0}, nil
-				}
-				return &ssh.ExecResult{ExitCode: 0}, nil
-			},
-			wantErr: false,
-		},
-		{
-			name: "update with DNS servers",
-			cfg: &Config{
-				DNSServers: []string{"192.168.1.10", "8.8.8.8"},
-			},
-			exec: func(command string) (*ssh.ExecResult, error) {
-				if strings.Contains(command, "systemctl is-active k3s") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: "active"}, nil
-				}
-				if strings.Contains(command, "systemctl is-active systemd-resolved") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: "active"}, nil
-				}
-				if strings.Contains(command, "systemd/resolved.conf.d") {
-					assert.Contains(t, command, "192.168.1.10")
-					return &ssh.ExecResult{ExitCode: 0}, nil
-				}
-				if strings.Contains(command, "systemctl restart k3s") {
-					return &ssh.ExecResult{ExitCode: 0}, nil
-				}
-				if strings.Contains(command, "k3s kubectl get nodes") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: "node1   Ready"}, nil
-				}
-				return &ssh.ExecResult{ExitCode: 0}, nil
-			},
-			wantErr: false,
-		},
-		{
-			name: "empty config - no changes",
-			cfg:  &Config{},
-			exec: func(command string) (*ssh.ExecResult, error) {
-				if strings.Contains(command, "systemctl is-active k3s") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: "active"}, nil
-				}
-				if strings.Contains(command, "cat /etc/rancher/k3s/registries.yaml") {
-					return &ssh.ExecResult{ExitCode: 0, Stdout: ""}, nil
-				}
-				// Should NOT try to restart k3s
-				if strings.Contains(command, "systemctl restart") {
-					t.Error("k3s should not be restarted when no config changes")
-				}
-				return &ssh.ExecResult{ExitCode: 0}, nil
-			},
-			wantErr: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			executor := &mockInstallSSHExecutor{execFunc: tt.exec}
-			err := UpdateK3sConfig(context.Background(), executor, tt.cfg)
-
-			if tt.wantErr {
-				assert.Error(t, err)
-				if tt.errMsg != "" {
-					assert.Contains(t, err.Error(), tt.errMsg)
-				}
-			} else {
-				assert.NoError(t, err)
-			}
-		})
-	}
-}
-
-func TestUpdateK3sConfigRefusesNodeIPChange(t *testing.T) {
-	wroteNetwork := false
-	restarted := false
-	executor := &mockInstallSSHExecutor{execFunc: func(command string) (*ssh.ExecResult, error) {
-		switch {
-		case strings.Contains(command, "systemctl is-active k3s"):
-			return &ssh.ExecResult{ExitCode: 0, Stdout: "active"}, nil
-		case strings.Contains(command, NetworkConfigPath) && strings.Contains(command, "sudo cat"):
-			return &ssh.ExecResult{ExitCode: 1}, nil
-		case strings.Contains(command, "/etc/rancher/k3s/config.yaml"):
-			return &ssh.ExecResult{ExitCode: 0, Stdout: "node-ip: 192.168.1.185\nflannel-iface: enp1s0\n"}, nil
-		case strings.Contains(command, "sudo tee "+NetworkConfigPath):
-			wroteNetwork = true
-		case strings.Contains(command, "systemctl restart k3s"):
-			restarted = true
-		}
-		return &ssh.ExecResult{ExitCode: 0}, nil
-	}}
-
-	err := UpdateK3sConfig(context.Background(), executor, &Config{
-		NodeIP: "100.81.89.62", FlannelIface: "tailscale0", AdvertiseAddress: "100.81.89.62",
-	})
-
-	require.ErrorContains(t, err, "refusing to change node-ip")
-	assert.False(t, wroteNetwork)
-	assert.False(t, restarted)
-}
-
-// TestInstallControlPlaneSkipsKubeVIPWithoutVIP guards the property that makes
-// a single control plane cluster converge: with no VIP to deploy, nothing
-// applies kube-vip manifests and nothing waits for a floating address.
-func TestInstallControlPlaneSkipsKubeVIPWithoutVIP(t *testing.T) {
-	var commands []string
-	executor := &mockInstallSSHExecutor{
-		execFunc: func(command string) (*ssh.ExecResult, error) {
-			commands = append(commands, command)
-			switch {
-			// Report no existing installation so the fresh-install path runs.
-			case strings.Contains(command, "systemctl is-active"):
-				return &ssh.ExecResult{Stdout: "inactive", ExitCode: 3}, nil
-			// kube-vip is not deployed here.
-			case strings.Contains(command, "get daemonset"):
-				return &ssh.ExecResult{ExitCode: 1}, nil
-			case strings.Contains(command, "kubectl get nodes"):
-				return &ssh.ExecResult{Stdout: "Ready", ExitCode: 0}, nil
-			}
-			return &ssh.ExecResult{ExitCode: 0}, nil
-		},
-	}
-
-	cfg := &Config{
-		ClusterInit:  true,
-		ClusterToken: "token",
-		NodeIP:       "192.168.1.185",
-		FlannelIface: "enp1s0",
-	}
-	require.NoError(t, InstallControlPlane(context.Background(), executor, cfg))
-
-	joined := strings.Join(commands, "\n")
-	// Querying whether kube-vip exists is fine; applying it is not.
-	assert.NotContains(t, joined, "kubectl apply",
-		"no kube-vip manifests may be applied when no VIP is deployed")
-	assert.NotContains(t, joined, "ip addr show",
-		"nothing should wait for a VIP that was never deployed")
-	assert.NotContains(t, joined, "ip route show default",
-		"the kube-vip interface detection that pairs it to the Flannel NIC must not run")
-}
-
-// TestInstallControlPlaneReportsButDoesNotDeleteStaleKubeVIP is the guard on
-// install staying non-destructive: it may report a kube-vip it no longer
-// manages, but removing it belongs to `foundry stack doctor --fix`.
-func TestInstallControlPlaneReportsButDoesNotDeleteStaleKubeVIP(t *testing.T) {
-	var commands []string
-	executor := &mockInstallSSHExecutor{
-		execFunc: func(command string) (*ssh.ExecResult, error) {
-			commands = append(commands, command)
-			switch {
-			case strings.Contains(command, "systemctl is-active"):
-				return &ssh.ExecResult{Stdout: "inactive", ExitCode: 3}, nil
-			// kube-vip IS deployed, left over from an earlier install.
-			case strings.Contains(command, "get daemonset"):
-				return &ssh.ExecResult{Stdout: "kube-vip", ExitCode: 0}, nil
-			case strings.Contains(command, "kubectl get nodes"):
-				return &ssh.ExecResult{Stdout: "Ready", ExitCode: 0}, nil
-			}
-			return &ssh.ExecResult{ExitCode: 0}, nil
-		},
-	}
-
-	cfg := &Config{
-		ClusterInit:  true,
-		ClusterToken: "token",
-		NodeIP:       "192.168.1.185",
-		FlannelIface: "enp1s0",
-	}
-	require.NoError(t, InstallControlPlane(context.Background(), executor, cfg))
-
-	joined := strings.Join(commands, "\n")
-	assert.NotContains(t, joined, "delete",
-		"install must never delete kube-vip; that is stack doctor --fix's job")
-}
-
-func TestStaleKubeVIPNotice(t *testing.T) {
-	notice := StaleKubeVIPNotice("10.0.0.11", "enp1s0")
-	assert.Contains(t, notice, "10.0.0.11")
-	assert.Contains(t, notice, "enp1s0")
-	assert.Contains(t, notice, "kubectl delete daemonset")
-
-	// Stays readable once the VIP has been dropped from stack.yaml.
-	bare := StaleKubeVIPNotice("", "")
-	assert.Contains(t, bare, "the API VIP")
-	assert.NotContains(t, bare, "  ''")
 }

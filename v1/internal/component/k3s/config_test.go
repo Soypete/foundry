@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGenerateRegistriesYAML(t *testing.T) {
@@ -107,79 +108,6 @@ func TestGenerateRegistriesConfig(t *testing.T) {
 			assert.True(t, strings.Contains(got, "insecure_skip_verify: true"), "should be insecure")
 		})
 	}
-}
-
-func TestPopulateRegistryConfig(t *testing.T) {
-	tests := []struct {
-		name        string
-		zotAddr     string
-		wantEmpty   bool
-		wantContain []string
-	}{
-		{
-			name:      "empty zot address produces empty config",
-			zotAddr:   "",
-			wantEmpty: true,
-		},
-		{
-			name:      "whitespace-only zot address is treated as empty",
-			zotAddr:   "   ",
-			wantEmpty: true,
-		},
-		{
-			name:      "valid zot address populates config",
-			zotAddr:   "zot.example.com",
-			wantEmpty: false,
-			wantContain: []string{
-				"docker.io",
-				"ghcr.io",
-				"http://zot.example.com:5000",
-			},
-		},
-		{
-			name:      "IP address populates config",
-			zotAddr:   "192.168.1.100",
-			wantEmpty: false,
-			wantContain: []string{
-				"docker.io",
-				"http://192.168.1.100:5000",
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{
-				AdditionalRegistries: []AdditionalRegistry{
-					{Name: "custom.registry.io"},
-				},
-			}
-			PopulateRegistryConfig(cfg, tt.zotAddr)
-
-			if tt.wantEmpty {
-				assert.Empty(t, cfg.RegistryConfig, "RegistryConfig should be empty when zotAddr is empty")
-			} else {
-				assert.NotEmpty(t, cfg.RegistryConfig, "RegistryConfig should not be empty when zotAddr is provided")
-				for _, want := range tt.wantContain {
-					assert.Contains(t, cfg.RegistryConfig, want, "expected config to contain: %s", want)
-				}
-			}
-		})
-	}
-}
-
-func TestPopulateRegistryConfig_WithAdditionalRegistries(t *testing.T) {
-	cfg := &Config{
-		AdditionalRegistries: []AdditionalRegistry{
-			{Name: "my.registry.io", HTTP: boolPtr(true)},
-		},
-	}
-	PopulateRegistryConfig(cfg, "zot.example.com")
-
-	assert.NotEmpty(t, cfg.RegistryConfig)
-	assert.Contains(t, cfg.RegistryConfig, "my.registry.io")
-	assert.Contains(t, cfg.RegistryConfig, "docker.io")
-	assert.Contains(t, cfg.RegistryConfig, "ghcr.io")
 }
 
 func strPtr(s string) *string { return &s }
@@ -453,6 +381,89 @@ func TestGenerateK3sInstallCommand(t *testing.T) {
 	assert.Contains(t, got, "--disable=traefik")
 }
 
+func TestGenerateK3sInstallCommandWithVersionPin(t *testing.T) {
+	cfg := &Config{
+		Version:      "v1.34.3+k3s1",
+		VIP:          "192.168.1.100",
+		ClusterInit:  true,
+		ClusterToken: "test-token",
+	}
+
+	got := GenerateK3sInstallCommand(cfg)
+
+	assert.Contains(t, got, "INSTALL_K3S_VERSION=v1.34.3+k3s1 sh -s - server")
+}
+
+func TestK3sUpgradeSelector(t *testing.T) {
+	tests := []struct {
+		name    string
+		current string
+		target  string
+		want    string
+		wantErr bool
+	}{
+		{name: "unpinned stays in current minor", current: "v1.34.3+k3s1", want: "INSTALL_K3S_CHANNEL=v1.34 "},
+		{name: "same minor pin", current: "v1.34.3+k3s1", target: "v1.34.10+k3s1", want: "INSTALL_K3S_VERSION=v1.34.10+k3s1 "},
+		{name: "next minor pin", current: "v1.34.3+k3s1", target: "v1.35.4+k3s1", want: "INSTALL_K3S_VERSION=v1.35.4+k3s1 "},
+		{name: "downgrade", current: "v1.35.4+k3s1", target: "v1.34.10+k3s1", wantErr: true},
+		{name: "skipped minor", current: "v1.34.3+k3s1", target: "v1.36.3+k3s1", wantErr: true},
+		{name: "invalid current", current: "unknown", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := K3sUpgradeSelector(tt.current, tt.target)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestK3sVersionsShareMinor(t *testing.T) {
+	same, err := K3sVersionsShareMinor("v1.34.3+k3s1", "v1.34.10+k3s1")
+	require.NoError(t, err)
+	assert.True(t, same)
+
+	same, err = K3sVersionsShareMinor("v1.34.3+k3s1", "v1.35.1+k3s1")
+	require.NoError(t, err)
+	assert.False(t, same)
+}
+
+func TestK3sUpgradeSelectorsPlansEachMinor(t *testing.T) {
+	selectors, err := K3sUpgradeSelectors("v1.34.3+k3s1", "v1.36.3+k3s1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"INSTALL_K3S_CHANNEL=v1.35 ",
+		"INSTALL_K3S_VERSION=v1.36.3+k3s1 ",
+	}, selectors)
+}
+
+func TestK3sUpgradeSelectorsDoesNothingAtExactTarget(t *testing.T) {
+	selectors, err := K3sUpgradeSelectors("v1.36.3+k3s1", "v1.36.3+k3s1")
+	require.NoError(t, err)
+	assert.Empty(t, selectors)
+}
+
+func TestK3sUpgradeSelectorsRejectsPatchDowngrade(t *testing.T) {
+	_, err := K3sUpgradeSelectors("v1.36.4+k3s1", "v1.36.3+k3s1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "downgrade")
+}
+
+func TestHighestK3sVersionSelectsClusterConvergenceTarget(t *testing.T) {
+	version, err := HighestK3sVersion([]string{
+		"v1.34.3+k3s1",
+		"v1.36.3+k3s1",
+		"v1.35.8+k3s1",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "v1.36.3+k3s1", version)
+}
+
 func TestGenerateResolvConfContent(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -547,56 +558,4 @@ func TestGenerateSystemdResolvdConfig(t *testing.T) {
 			assert.True(t, strings.HasSuffix(got, "\n"))
 		})
 	}
-}
-
-// TestGenerateNetworkConfigYAMLLANUnchanged is the backward compatibility
-// contract for network_substrate: a LAN config must produce exactly the output
-// it produced before the substrate existed. If this fails, an existing cluster
-// would see its drop-in rewritten and K3s restarted for no reason.
-func TestGenerateNetworkConfigYAMLLANUnchanged(t *testing.T) {
-	cfg := &Config{
-		NodeIP:           "192.168.1.185",
-		FlannelIface:     "enp1s0",
-		AdvertiseAddress: "192.168.1.185",
-	}
-
-	const want = `# Generated by Foundry; do not put credentials in this file.
-node-ip: 192.168.1.185
-flannel-iface: enp1s0
-advertise-address: 192.168.1.185
-`
-	assert.Equal(t, want, GenerateNetworkConfigYAML(cfg, true))
-	assert.NotContains(t, GenerateNetworkConfigYAML(cfg, true), "flannel-mtu",
-		"the LAN needs no explicit MTU; Flannel derives 1450 from a 1500-byte NIC")
-}
-
-func TestGenerateNetworkConfigYAMLTailscaleMTU(t *testing.T) {
-	cfg := &Config{
-		NodeIP:           "100.81.89.62",
-		FlannelIface:     "tailscale0",
-		AdvertiseAddress: "100.81.89.62",
-		FlannelMTU:       1230,
-	}
-
-	content := GenerateNetworkConfigYAML(cfg, true)
-	assert.Contains(t, content, "node-ip: 100.81.89.62")
-	assert.Contains(t, content, "flannel-iface: tailscale0")
-	assert.Contains(t, content, "flannel-mtu: 1230")
-}
-
-func TestGenerateK3sServerFlagsMTU(t *testing.T) {
-	base := &Config{ClusterInit: true, ClusterToken: "t", NodeIP: "192.168.1.185", FlannelIface: "enp1s0"}
-	assert.NotContains(t, strings.Join(GenerateK3sServerFlags(base), " "), "--flannel-mtu")
-
-	overlay := &Config{ClusterInit: true, ClusterToken: "t", NodeIP: "100.81.89.62", FlannelIface: "tailscale0", FlannelMTU: 1230}
-	assert.Contains(t, strings.Join(GenerateK3sServerFlags(overlay), " "), "--flannel-mtu 1230")
-}
-
-func TestGenerateTailscaleOrderingDropIn(t *testing.T) {
-	dropIn := GenerateTailscaleOrderingDropIn()
-	assert.Contains(t, dropIn, "After=tailscaled.service")
-	// Wants= rather than Requires=: a tailscaled failure should degrade the
-	// node, not stop K3s from starting at all.
-	assert.Contains(t, dropIn, "Wants=tailscaled.service")
-	assert.NotContains(t, dropIn, "Requires=")
 }
