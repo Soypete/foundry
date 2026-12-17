@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
@@ -35,7 +36,7 @@ var operatorSelectors = []string{
 }
 
 // KubeAdapter implements the Kubernetes-facing interfaces this package needs
-// (SecretWriter, KubernetesClient, IngressLister) over the standard clients.
+// (SecretWriter, KubernetesClient, ConfigMapDataApplier, IngressLister) over the standard clients.
 type KubeAdapter struct {
 	clientset kubernetes.Interface
 	dynamic   dynamic.Interface
@@ -137,6 +138,26 @@ func (k *KubeAdapter) Apply(ctx context.Context, manifest map[string]interface{}
 	obj.SetResourceVersion(existing.GetResourceVersion())
 	if _, err := resource.Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
 		return fmt.Errorf("failed to update %s %s: %w", obj.GetKind(), obj.GetName(), err)
+	}
+	return nil
+}
+
+// fieldManager is the server-side apply field manager Foundry writes as.
+const fieldManager = "foundry"
+
+// ApplyConfigMapData sets the given keys in a ConfigMap with server-side
+// apply, creating the ConfigMap when it does not exist.
+//
+// Unlike Apply, which replaces the whole object, server-side apply merges the
+// data map per key: keys Foundry does not name stay as they are, whoever wrote
+// them. Force takes ownership of the named keys only, so a key first written
+// by hand (kubectl apply) is updated rather than reported as a conflict.
+func (k *KubeAdapter) ApplyConfigMapData(ctx context.Context, namespace, name string, data map[string]string) error {
+	cm := corev1ac.ConfigMap(name, namespace).WithData(data)
+	_, err := k.clientset.CoreV1().ConfigMaps(namespace).Apply(ctx, cm,
+		metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+	if err != nil {
+		return fmt.Errorf("failed to apply ConfigMap %s/%s: %w", namespace, name, err)
 	}
 	return nil
 }

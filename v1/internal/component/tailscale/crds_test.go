@@ -11,9 +11,28 @@ import (
 )
 
 // mockKubernetesClient is a mock implementation of KubernetesClient for testing.
+//
+// It also implements ConfigMapDataApplier, recording ConfigMap writes apart
+// from custom resources.
 type mockKubernetesClient struct {
-	applyErr         error
-	manifestsApplied []map[string]interface{}
+	applyErr          error
+	manifestsApplied  []map[string]interface{}
+	configMapErr      error
+	configMapsApplied []appliedConfigMap
+}
+
+type appliedConfigMap struct {
+	namespace string
+	name      string
+	data      map[string]string
+}
+
+func (m *mockKubernetesClient) ApplyConfigMapData(ctx context.Context, namespace, name string, data map[string]string) error {
+	if m.configMapErr != nil {
+		return m.configMapErr
+	}
+	m.configMapsApplied = append(m.configMapsApplied, appliedConfigMap{namespace: namespace, name: name, data: data})
+	return nil
 }
 
 func (m *mockKubernetesClient) Apply(ctx context.Context, manifest map[string]interface{}) error {

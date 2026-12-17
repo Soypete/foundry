@@ -100,6 +100,10 @@ components:
   #   # Optional: deploy a nameserver so pods can resolve tailnet names
   #   # (default: false; exposing services does not need it)
   #   # dns_config: true
+  #   # Optional: let pods resolve tailnet (*.ts.net) names by forwarding the
+  #   # tailnet's MagicDNS domain from CoreDNS (needs tailscaled on every node).
+  #   # tailnet_domain: example.ts.net
+  #   # tailnet_dns: 100.100.100.100
 
   # grafana:
   #   # Grafana alerting, passed through to Grafana's native file-based provisioning

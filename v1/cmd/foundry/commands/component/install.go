@@ -857,7 +857,11 @@ func installTailscaleComponent(ctx context.Context, cmd *cli.Command, stackConfi
 	if err != nil {
 		return fmt.Errorf("failed to create CRD installer: %w", err)
 	}
-	installer, err := tailscale.NewInstaller(helmInstaller, crdInstaller, adapter, tsCfg)
+	tailnetDNS, err := tailscale.NewTailnetDNSInstaller(adapter, tsCfg)
+	if err != nil {
+		return fmt.Errorf("failed to create tailnet DNS installer: %w", err)
+	}
+	installer, err := tailscale.NewInstaller(helmInstaller, crdInstaller, tailnetDNS, adapter, tsCfg)
 	if err != nil {
 		return fmt.Errorf("failed to create Tailscale installer: %w", err)
 	}
@@ -872,6 +876,10 @@ func installTailscaleComponent(ctx context.Context, cmd *cli.Command, stackConfi
 		fmt.Printf("  Advertising subnet routes: %v\n", tsCfg.AdvertiseRoutes)
 	} else {
 		fmt.Println("  No subnet routes advertised (cluster networks stay internal)")
+	}
+	if domain, err := tsCfg.TailnetDomainName(); err == nil && domain != "" {
+		fmt.Printf("  CoreDNS forwards %s to the tailnet resolver (%s/%s, key %s)\n",
+			domain, tailscale.CoreDNSCustomNamespace, tailscale.CoreDNSCustomConfigMap, tailscale.TailnetServerKey)
 	}
 
 	// Report what the operator is exposing, so a successful install says
@@ -953,6 +961,20 @@ func newTailscaleConfig(comp config.ComponentConfig, clientID, clientSecret, ver
 			return nil, fmt.Errorf("components.tailscale.dns_config must be true or false, got %v", raw)
 		}
 		cfg.DNSConfig = enabled
+	}
+	if raw, present := compCfg["tailnet_domain"]; present {
+		domain, ok := compCfg.GetString("tailnet_domain")
+		if !ok {
+			return nil, fmt.Errorf("components.tailscale.tailnet_domain must be a string, got %v", raw)
+		}
+		cfg.TailnetDomain = domain
+	}
+	if raw, present := compCfg["tailnet_dns"]; present {
+		resolver, ok := compCfg.GetString("tailnet_dns")
+		if !ok {
+			return nil, fmt.Errorf("components.tailscale.tailnet_dns must be a string, got %v", raw)
+		}
+		cfg.TailnetDNS = resolver
 	}
 
 	return cfg, nil
