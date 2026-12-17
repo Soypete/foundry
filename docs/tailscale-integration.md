@@ -251,6 +251,34 @@ spec:
 The operator provisions a proxy and publishes its tailnet hostname on the
 ingress status, which is what `tailscale health` reports.
 
+### Resolving tailnet names from pods
+
+Pods resolve names through the cluster's CoreDNS, which does not know the
+tailnet. To let them resolve `*.ts.net` names, set the tailnet's MagicDNS
+domain (shown under DNS in the Tailscale admin console):
+
+```yaml
+components:
+  tailscale:
+    tailnet_domain: tail1234.ts.net
+    # Optional: the resolver to forward to (default: 100.100.100.100, MagicDNS)
+    # tailnet_dns: 100.100.100.100
+```
+
+`foundry component install tailscale` then writes a server block forwarding
+that domain to the resolver into the `tailnet.server` key of the
+`kube-system/coredns-custom` ConfigMap, which k3s's CoreDNS imports. It is off
+unless `tailnet_domain` is set, and it requires tailscaled on every node, since
+100.100.100.100 is answered by the node's own tailscaled.
+
+Only the `tailnet.server` key is written, with server-side apply, so other keys
+in `coredns-custom` are kept. Removing `tailnet_domain` later does not delete
+the key. `component upgrade` never changes it; re-run
+`foundry component install tailscale` to apply a change.
+
+Pods on Alpine (musl) also need sane search domains: a stray search domain such
+as `example.com` in the tailnet's DNS settings can break their lookups.
+
 ## Troubleshooting
 
 ### Remote kubectl times out
