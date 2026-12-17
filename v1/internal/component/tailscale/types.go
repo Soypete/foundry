@@ -2,7 +2,16 @@ package tailscale
 
 import (
 	"fmt"
+	"net"
+	"strings"
 )
+
+// DefaultTailnetDNS is Tailscale's MagicDNS resolver. It answers on every node
+// that runs tailscaled, which is what lets CoreDNS forward to it.
+const DefaultTailnetDNS = "100.100.100.100"
+
+// tailnetDomainSuffix is the suffix every Tailscale tailnet domain carries.
+const tailnetDomainSuffix = ".ts.net"
 
 // Config is the Tailscale operator component configuration.
 //
@@ -41,6 +50,16 @@ type Config struct {
 	// DNSConfig deploys a nameserver that resolves tailnet names from inside
 	// the cluster (default: false).
 	DNSConfig bool `json:"dns_config,omitempty" yaml:"dns_config,omitempty"`
+
+	// TailnetDomain is the tailnet's MagicDNS domain (e.g. tail1234.ts.net).
+	// When set, install points the cluster's CoreDNS at TailnetDNS for names
+	// under it, so pods resolve tailnet names (default: unset, which leaves
+	// CoreDNS alone).
+	TailnetDomain string `json:"tailnet_domain,omitempty" yaml:"tailnet_domain,omitempty"`
+
+	// TailnetDNS is the resolver CoreDNS forwards tailnet names to
+	// (default: 100.100.100.100, Tailscale's MagicDNS resolver).
+	TailnetDNS string `json:"tailnet_dns,omitempty" yaml:"tailnet_dns,omitempty"`
 }
 
 // Validate checks that the Tailscale configuration is valid.
@@ -58,5 +77,73 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("oauth_client_secret is required")
 	}
 
+	if _, err := c.TailnetDomainName(); err != nil {
+		return err
+	}
+	if _, err := c.TailnetResolver(); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+// TailnetDNSEnabled reports whether install manages the CoreDNS forward for
+// tailnet names.
+func (c *Config) TailnetDNSEnabled() bool {
+	return strings.TrimSpace(c.TailnetDomain) != ""
+}
+
+// TailnetDomainName returns the normalized tailnet domain: trimmed, lowercased,
+// without a trailing dot. Returns "" when tailnet_domain is unset.
+func (c *Config) TailnetDomainName() (string, error) {
+	raw := strings.TrimSpace(c.TailnetDomain)
+	if raw == "" {
+		return "", nil
+	}
+	domain := strings.ToLower(strings.TrimSuffix(raw, "."))
+
+	if !strings.HasSuffix(domain, tailnetDomainSuffix) || domain == strings.TrimPrefix(tailnetDomainSuffix, ".") {
+		return "", fmt.Errorf("tailnet_domain %q must be a tailnet MagicDNS domain ending in .ts.net, like tail1234.ts.net "+
+			"(shown under DNS in the Tailscale admin console)", raw)
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if !validDNSLabel(label) {
+			return "", fmt.Errorf("tailnet_domain %q is not a valid DNS name: label %q must be 1-63 letters, "+
+				"digits or hyphens, not starting or ending with a hyphen", raw, label)
+		}
+	}
+	return domain, nil
+}
+
+// TailnetResolver returns the address CoreDNS forwards tailnet names to,
+// defaulting to Tailscale's MagicDNS resolver.
+func (c *Config) TailnetResolver() (string, error) {
+	raw := strings.TrimSpace(c.TailnetDNS)
+	if raw == "" {
+		return DefaultTailnetDNS, nil
+	}
+	if !c.TailnetDNSEnabled() {
+		return "", fmt.Errorf("tailnet_dns is set but tailnet_domain is not; set tailnet_domain to enable the forward")
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil {
+		return "", fmt.Errorf("tailnet_dns %q must be an IP address, like %s", raw, DefaultTailnetDNS)
+	}
+	return ip.String(), nil
+}
+
+// validDNSLabel reports whether label is a lowercase RFC 1123 DNS label.
+func validDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for _, r := range label {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+			return false
+		}
+	}
+	return true
 }

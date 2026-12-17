@@ -48,9 +48,11 @@ func newTestInstaller(t *testing.T, cfg *Config, helmClient *mockHelmClient) (*I
 	k8sClient := &mockKubernetesClient{}
 	crdInstaller, err := NewCRDInstaller(k8sClient, cfg)
 	require.NoError(t, err)
+	tailnetDNS, err := NewTailnetDNSInstaller(k8sClient, cfg)
+	require.NoError(t, err)
 	secrets := &fakeSecretWriter{}
 
-	installer, err := NewInstaller(helmInstaller, crdInstaller, secrets, cfg)
+	installer, err := NewInstaller(helmInstaller, crdInstaller, tailnetDNS, secrets, cfg)
 	require.NoError(t, err)
 	return installer, k8sClient, secrets
 }
@@ -61,22 +63,26 @@ func TestNewInstaller(t *testing.T) {
 	require.NoError(t, err)
 	crdInstaller, err := NewCRDInstaller(&mockKubernetesClient{}, cfg)
 	require.NoError(t, err)
+	dns, err := NewTailnetDNSInstaller(&mockKubernetesClient{}, cfg)
+	require.NoError(t, err)
 
 	tests := []struct {
 		name    string
 		helm    *HelmInstaller
 		crds    *CRDInstaller
+		dns     *TailnetDNSInstaller
 		secrets SecretWriter
 		config  *Config
 		wantErr string
 	}{
-		{name: "valid", helm: helmInstaller, crds: crdInstaller, secrets: &fakeSecretWriter{}, config: validConfig()},
-		{name: "nil helm", crds: crdInstaller, secrets: &fakeSecretWriter{}, config: validConfig(), wantErr: "helm installer cannot be nil"},
-		{name: "nil crds", helm: helmInstaller, secrets: &fakeSecretWriter{}, config: validConfig(), wantErr: "crd installer cannot be nil"},
-		{name: "nil secrets", helm: helmInstaller, crds: crdInstaller, config: validConfig(), wantErr: "secret writer cannot be nil"},
-		{name: "nil config", helm: helmInstaller, crds: crdInstaller, secrets: &fakeSecretWriter{}, wantErr: "config cannot be nil"},
+		{name: "valid", helm: helmInstaller, crds: crdInstaller, dns: dns, secrets: &fakeSecretWriter{}, config: validConfig()},
+		{name: "nil helm", crds: crdInstaller, dns: dns, secrets: &fakeSecretWriter{}, config: validConfig(), wantErr: "helm installer cannot be nil"},
+		{name: "nil crds", helm: helmInstaller, dns: dns, secrets: &fakeSecretWriter{}, config: validConfig(), wantErr: "crd installer cannot be nil"},
+		{name: "nil tailnet DNS", helm: helmInstaller, crds: crdInstaller, secrets: &fakeSecretWriter{}, config: validConfig(), wantErr: "tailnet DNS installer cannot be nil"},
+		{name: "nil secrets", helm: helmInstaller, crds: crdInstaller, dns: dns, config: validConfig(), wantErr: "secret writer cannot be nil"},
+		{name: "nil config", helm: helmInstaller, crds: crdInstaller, dns: dns, secrets: &fakeSecretWriter{}, wantErr: "config cannot be nil"},
 		{
-			name: "missing OAuth credentials", helm: helmInstaller, crds: crdInstaller,
+			name: "missing OAuth credentials", helm: helmInstaller, crds: crdInstaller, dns: dns,
 			secrets: &fakeSecretWriter{}, config: &Config{},
 			wantErr: "oauth_client_id is required",
 		},
@@ -84,7 +90,7 @@ func TestNewInstaller(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			installer, err := NewInstaller(tt.helm, tt.crds, tt.secrets, tt.config)
+			installer, err := NewInstaller(tt.helm, tt.crds, tt.dns, tt.secrets, tt.config)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErr)
@@ -250,7 +256,9 @@ func TestInstall(t *testing.T) {
 		require.NoError(t, err)
 		crdInstaller, err := NewCRDInstaller(&mockKubernetesClient{}, validConfig())
 		require.NoError(t, err)
-		installer, err := NewInstaller(helmInstaller, crdInstaller,
+		dns, err := NewTailnetDNSInstaller(&mockKubernetesClient{}, validConfig())
+		require.NoError(t, err)
+		installer, err := NewInstaller(helmInstaller, crdInstaller, dns,
 			&fakeSecretWriter{err: fmt.Errorf("forbidden")}, validConfig())
 		require.NoError(t, err)
 
@@ -276,6 +284,55 @@ func TestInstall(t *testing.T) {
 		err := installer.Install(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "chart missing")
+	})
+}
+
+func TestInstallTailnetDNS(t *testing.T) {
+	t.Run("leaves CoreDNS alone by default", func(t *testing.T) {
+		installer, k8sClient, _ := newTestInstaller(t, validConfig(), &mockHelmClient{})
+		require.NoError(t, installer.Install(context.Background()))
+		assert.Empty(t, k8sClient.configMapsApplied)
+	})
+
+	t.Run("writes the forward when tailnet_domain is set", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.TailnetDomain = "tail6fbc5.ts.net"
+		installer, k8sClient, _ := newTestInstaller(t, cfg, &mockHelmClient{})
+		require.NoError(t, installer.Install(context.Background()))
+
+		require.Len(t, k8sClient.configMapsApplied, 1)
+		applied := k8sClient.configMapsApplied[0]
+		assert.Equal(t, CoreDNSCustomNamespace, applied.namespace)
+		assert.Equal(t, CoreDNSCustomConfigMap, applied.name)
+		assert.Contains(t, applied.data[TailnetServerKey], "forward . 100.100.100.100")
+	})
+
+	t.Run("failure stops before the Connector", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.TailnetDomain = "tail6fbc5.ts.net"
+		cfg.AdvertiseRoutes = []string{testLANRoute}
+		installer, k8sClient, _ := newTestInstaller(t, cfg, &mockHelmClient{})
+		k8sClient.configMapErr = fmt.Errorf("forbidden")
+
+		err := installer.Install(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "tailnet DNS forward")
+		assert.Contains(t, err.Error(), "forbidden")
+		assert.Empty(t, k8sClient.manifestsApplied, "no Connector after a failed DNS step")
+	})
+
+	t.Run("rejects an invalid domain at construction", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.TailnetDomain = "example.com"
+		helmInstaller, err := NewHelmInstaller(&mockHelmClient{}, cfg)
+		require.NoError(t, err)
+		crdInstaller, err := NewCRDInstaller(&mockKubernetesClient{}, cfg)
+		require.NoError(t, err)
+		dns, err := NewTailnetDNSInstaller(&mockKubernetesClient{}, cfg)
+		require.NoError(t, err)
+
+		_, err = NewInstaller(helmInstaller, crdInstaller, dns, &fakeSecretWriter{}, cfg)
+		assert.ErrorContains(t, err, ".ts.net")
 	})
 }
 
