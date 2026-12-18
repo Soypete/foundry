@@ -21,10 +21,11 @@ const (
 // HelmInstaller and CRDInstaller. Each step converges rather than recreating, so
 // a second run makes no changes.
 type Installer struct {
-	helm    *HelmInstaller
-	crds    *CRDInstaller
-	secrets SecretWriter
-	config  *Config
+	helm       *HelmInstaller
+	crds       *CRDInstaller
+	tailnetDNS *TailnetDNSInstaller
+	secrets    SecretWriter
+	config     *Config
 }
 
 // SecretWriter creates or updates the Kubernetes secret carrying the operator's
@@ -40,12 +41,15 @@ type SecretWriter interface {
 // installation may reference it. The VIP is internal to the cluster data plane,
 // and advertising it on the tailnet is what previously placed cluster traffic
 // on Tailscale.
-func NewInstaller(helmInstaller *HelmInstaller, crdInstaller *CRDInstaller, secrets SecretWriter, cfg *Config) (*Installer, error) {
+func NewInstaller(helmInstaller *HelmInstaller, crdInstaller *CRDInstaller, tailnetDNS *TailnetDNSInstaller, secrets SecretWriter, cfg *Config) (*Installer, error) {
 	if helmInstaller == nil {
 		return nil, fmt.Errorf("helm installer cannot be nil")
 	}
 	if crdInstaller == nil {
 		return nil, fmt.Errorf("crd installer cannot be nil")
+	}
+	if tailnetDNS == nil {
+		return nil, fmt.Errorf("tailnet DNS installer cannot be nil")
 	}
 	if secrets == nil {
 		return nil, fmt.Errorf("secret writer cannot be nil")
@@ -58,10 +62,11 @@ func NewInstaller(helmInstaller *HelmInstaller, crdInstaller *CRDInstaller, secr
 	}
 
 	return &Installer{
-		helm:    helmInstaller,
-		crds:    crdInstaller,
-		secrets: secrets,
-		config:  cfg,
+		helm:       helmInstaller,
+		crds:       crdInstaller,
+		tailnetDNS: tailnetDNS,
+		secrets:    secrets,
+		config:     cfg,
 	}, nil
 }
 
@@ -96,7 +101,15 @@ func (i *Installer) Install(ctx context.Context) error {
 		return fmt.Errorf("failed to deploy DNSConfig: %w", err)
 	}
 
-	// Step 5: Connector, only when subnet routes are configured. Never
+	// Step 5: CoreDNS forward for tailnet names, only when tailnet_domain is
+	// set. It sits beside the DNSConfig step as the other DNS setting, and
+	// before the Connector so a Connector failure does not leave pods unable
+	// to resolve tailnet names. Install-only: Upgrade never touches CoreDNS.
+	if err := i.tailnetDNS.DeployTailnetDNS(ctx); err != nil {
+		return fmt.Errorf("failed to deploy tailnet DNS forward: %w", err)
+	}
+
+	// Step 6: Connector, only when subnet routes are configured. Never
 	// advertises cluster-internal networks.
 	if err := i.crds.DeployConnector(ctx); err != nil {
 		return fmt.Errorf("failed to deploy Connector: %w", err)

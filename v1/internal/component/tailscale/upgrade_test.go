@@ -247,3 +247,25 @@ func TestComponentPointsAtCommands(t *testing.T) {
 	assert.ErrorContains(t, comp.Upgrade(context.Background(), nil), "component upgrade tailscale")
 	assert.NotContains(t, comp.Uninstall(context.Background()).Error(), "install tailscale'")
 }
+
+// clusterRecordingUpgradeClient is an upgrade client that could also write to
+// the cluster, so a test can prove Upgrade never reaches for those methods.
+type clusterRecordingUpgradeClient struct {
+	fakeUpgradeClient
+	mockKubernetesClient
+}
+
+// Upgrade must never change the tailnet DNS forward, even when its client
+// could: it only moves the chart version. Re-running install applies it.
+func TestUpgraderNeverWritesTailnetDNS(t *testing.T) {
+	client := &clusterRecordingUpgradeClient{fakeUpgradeClient: fakeUpgradeClient{state: deployedState()}}
+	upgrader := newTestUpgrader(t, client)
+
+	require.NoError(t, upgrader.Upgrade(context.Background(), "1.106.5"))
+	_, err := upgrader.Preview(context.Background(), "1.106.5")
+	require.NoError(t, err)
+
+	assert.Len(t, client.upgradeCalls, 1)
+	assert.Empty(t, client.configMapsApplied, "upgrade must not touch CoreDNS")
+	assert.Empty(t, client.manifestsApplied, "upgrade must not apply a Connector or DNSConfig")
+}
