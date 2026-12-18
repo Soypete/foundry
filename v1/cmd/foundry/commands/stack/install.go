@@ -24,6 +24,7 @@ import (
 	"github.com/catalystcommunity/foundry/v1/internal/component/gatewayapi"
 	"github.com/catalystcommunity/foundry/v1/internal/component/gatewaycontroller"
 	"github.com/catalystcommunity/foundry/v1/internal/component/grafana"
+	kyvernocomponent "github.com/catalystcommunity/foundry/v1/internal/component/kyverno"
 	"github.com/catalystcommunity/foundry/v1/internal/component/loki"
 	"github.com/catalystcommunity/foundry/v1/internal/component/openbao"
 	"github.com/catalystcommunity/foundry/v1/internal/component/prometheus"
@@ -32,6 +33,7 @@ import (
 	"github.com/catalystcommunity/foundry/v1/internal/component/tailscale"
 	"github.com/catalystcommunity/foundry/v1/internal/component/velero"
 	"github.com/catalystcommunity/foundry/v1/internal/config"
+	"github.com/catalystcommunity/foundry/v1/internal/console"
 	"github.com/catalystcommunity/foundry/v1/internal/container"
 	"github.com/catalystcommunity/foundry/v1/internal/dashboards"
 	"github.com/catalystcommunity/foundry/v1/internal/helm"
@@ -43,31 +45,36 @@ import (
 	"github.com/catalystcommunity/foundry/v1/internal/sudo"
 	"github.com/urfave/cli/v3"
 	gossh "golang.org/x/crypto/ssh"
-	"golang.org/x/term"
 )
 
 // checkAllComponentsInstalled checks if all components are actually installed
-func checkAllComponentsInstalled(ctx context.Context, state *setup.SetupState) bool {
-	// Check Phase 2 components via state flags
-	phase2Complete := state.OpenBAOInstalled &&
+func checkAllComponentsInstalled(ctx context.Context, cfg *config.Config) bool {
+	state := cfg.SetupState
+	if state == nil {
+		return false
+	}
+	// Host components do not expose a common status client.
+	hostComponentsComplete := state.OpenBAOInstalled &&
 		state.OpenBAOInitialized &&
 		state.DNSInstalled &&
 		state.DNSZonesCreated &&
 		state.ZotInstalled &&
 		state.K8sInstalled
 
-	if !phase2Complete {
+	if !hostComponentsComplete {
 		return false
 	}
 
-	// Check Phase 3 components via actual status
-	// Order: gateway-api, storage, prometheus, contour, cert-manager, seaweedfs, external-dns, loki, grafana, velero
-	phase3Components := []string{
+	// Kubernetes components expose status through the component registry.
+	// Install cert-manager before Contour so Contour can create its Gateway
+	// certificate and HTTPS listener during the first stack installation.
+	kubernetesComponents := []string{
 		"gateway-api",
+		"kyverno",
 		"storage",
 		"prometheus",
-		"contour",
 		"cert-manager",
+		"contour",
 		"seaweedfs",
 		"external-dns",
 		"loki",
@@ -75,7 +82,10 @@ func checkAllComponentsInstalled(ctx context.Context, state *setup.SetupState) b
 		"velero",
 	}
 
-	for _, name := range phase3Components {
+	for _, name := range kubernetesComponents {
+		if toggleableComponents[name] && !componentEnabled(cfg, name) {
+			continue
+		}
 		comp := component.Get(name)
 		if comp != nil {
 			status, err := comp.Status(ctx)
@@ -242,14 +252,20 @@ func RunInstall(ctx context.Context, options InstallOptions) error {
 	if cfg.SetupState == nil {
 		cfg.SetupState = &setup.SetupState{}
 	}
+	if err := config.ApplyPolicyDefaults(cfg); err != nil {
+		return fmt.Errorf("load policy defaults: %w", err)
+	}
 
 	// Check if all components are actually installed (don't rely solely on StackComplete flag)
-	allComponentsInstalled := checkAllComponentsInstalled(ctx, cfg.SetupState)
+	allComponentsInstalled := checkAllComponentsInstalled(ctx, cfg)
 	upgradeMode := options.Upgrade
 	if allComponentsInstalled && !upgradeMode {
 		fmt.Println("\n✓ Stack is already complete!")
 		fmt.Println("\nTo upgrade components with new configuration, use: foundry stack install --upgrade")
-		return nil
+		if options.DryRun {
+			return printStackPlan(cfg, setup.DetermineNextStep(cfg.SetupState))
+		}
+		return reconcileConfiguredPolicies(ctx, cfg)
 	}
 
 	// Determine next step
@@ -302,7 +318,7 @@ func RunInstall(ctx context.Context, options InstallOptions) error {
 		return nil
 	}
 
-	// Phase 1: Host Configuration
+	// Host configuration must finish before network and component work.
 	if err := ensureHostsConfigured(ctx, cfg, options.NonInteractive); err != nil {
 		return fmt.Errorf("host configuration failed: %w", err)
 	}
@@ -311,18 +327,16 @@ func RunInstall(ctx context.Context, options InstallOptions) error {
 		return fmt.Errorf("save host configuration state: %w", err)
 	}
 
-	// Phase 2: Network Planning and Validation
+	// The network values are inputs to component installation.
 	if err := ensureNetworkPlanned(ctx, cfg, options.NonInteractive); err != nil {
 		return fmt.Errorf("network planning failed: %w", err)
 	}
 
-	// Phase 3: Component Installation
 	if err := installComponents(ctx, cfg, configPath, options.Yes, upgradeMode); err != nil {
 		return fmt.Errorf("component installation failed: %w", err)
 	}
 
-	// Phase 4: Final validation
-	// Only mark complete if we actually finished (not an early exit at checkpoint)
+	// An integration-test checkpoint can return before the final state update.
 	if !cfg.SetupState.StackComplete {
 		cfg.SetupState.StackComplete = true
 		if err := config.Save(cfg, configPath); err != nil {
@@ -508,6 +522,7 @@ func createConfigFromFlags(clusterName, domain string, hosts []string, vip strin
 			Backend:    "gsqlite3",
 			Forwarders: forwarders,
 		},
+		Components: defaultComponentConfigs(),
 	}
 
 	return cfg, nil
@@ -600,9 +615,27 @@ func createConfigInteractive() (*config.Config, error) {
 			Backend:    "gsqlite3",
 			Forwarders: []string{"8.8.8.8", "1.1.1.1"},
 		},
+		Components: defaultComponentConfigs(),
 	}
 
 	return cfg, nil
+}
+
+func defaultComponentConfigs() config.ComponentMap {
+	names := []string{
+		"openbao", "dns", "zot", "k3s", "gateway-api", "kyverno", "storage",
+		"prometheus", "cert-manager", "contour", "gateway-controller",
+		"seaweedfs", "external-dns", "loki", "grafana", "velero",
+	}
+	components := make(config.ComponentMap, len(names))
+	for _, name := range names {
+		allow := true
+		components[name] = config.ComponentConfig{AllowUpgrades: &allow}
+	}
+	gatewayController := components["gateway-controller"]
+	gatewayController.Config = map[string]any{"enabled": true}
+	components["gateway-controller"] = gatewayController
+	return components
 }
 
 // ensureHostsConfigured validates that hosts are added and configured
@@ -756,22 +789,24 @@ func ensureNetworkPlanned(ctx context.Context, cfg *config.Config, nonInteractiv
 }
 
 // installComponents installs all components in order with state tracking
-// If upgrade is true, K8s components will be upgraded even if already installed
-// optInComponents are not installed by a default stack install; they require
-// an explicit components.<name>.enabled: true in the stack config.
-var optInComponents = map[string]bool{
+// If upgrade is true, installed components are upgraded unless their component
+// configuration disables upgrades.
+// toggleableComponents can be disabled explicitly in the stack configuration.
+// These components are enabled when the enabled field is absent.
+var toggleableComponents = map[string]bool{
 	"gateway-controller": true,
+	"kyverno":            true,
 }
 
-// componentEnabled reports whether an opt-in component is turned on in the stack
-// config via components.<name>.enabled: true.
+// componentEnabled reports whether a toggleable component is enabled. An
+// absent component or enabled field uses the default value of true.
 func componentEnabled(cfg *config.Config, name string) bool {
 	cc, ok := cfg.Components[name]
 	if !ok {
-		return false
+		return true
 	}
 	enabled, ok := cc.Config["enabled"].(bool)
-	return ok && enabled
+	return !ok || enabled
 }
 
 // buildGatewayControllerConfig copies the user's components.gateway-controller
@@ -797,6 +832,9 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 
 	// Helper function to check component status via registry
 	checkComponentStatus := func(name string) bool {
+		if componentMarkedInstalled(cfg, name) {
+			return true
+		}
 		comp := component.Get(name)
 		if comp == nil {
 			return false
@@ -826,7 +864,7 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 		}
 	}
 
-	// Define installation order (matches Phase 2 + Phase 3 architecture)
+	// The order keeps host services before their Kubernetes dependents.
 	components := []struct {
 		name      string
 		checkFunc func(*setup.SetupState) bool
@@ -883,6 +921,15 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 				trackComponent("gateway-api")
 			},
 		},
+		{
+			name: "kyverno",
+			checkFunc: func(s *setup.SetupState) bool {
+				return checkComponentStatus("kyverno")
+			},
+			setFunc: func(s *setup.SetupState) {
+				trackComponent("kyverno")
+			},
+		},
 		// Storage must come before prometheus because prometheus is configured to use
 		// the longhorn storage class which is provided by the storage component
 		{
@@ -907,6 +954,15 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 			},
 		},
 		{
+			name: "cert-manager",
+			checkFunc: func(s *setup.SetupState) bool {
+				return checkComponentStatus("cert-manager")
+			},
+			setFunc: func(s *setup.SetupState) {
+				trackComponent("cert-manager")
+			},
+		},
+		{
 			name: "contour",
 			checkFunc: func(s *setup.SetupState) bool {
 				return checkComponentStatus("contour")
@@ -923,15 +979,6 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 			},
 			setFunc: func(s *setup.SetupState) {
 				trackComponent("gateway-controller")
-			},
-		},
-		{
-			name: "cert-manager",
-			checkFunc: func(s *setup.SetupState) bool {
-				return checkComponentStatus("cert-manager")
-			},
-			setFunc: func(s *setup.SetupState) {
-				trackComponent("cert-manager")
 			},
 		},
 		{
@@ -981,18 +1028,9 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 		},
 	}
 
-	// K8s components that can be upgraded with --upgrade flag
-	k8sComponents := map[string]bool{
-		"gateway-api": true, "contour": true, "cert-manager": true, "storage": true,
-		"seaweedfs": true, "prometheus": true, "external-dns": true,
-		"loki": true, "grafana": true, "velero": true,
-		"gateway-controller": true,
-	}
-
 	for i, comp := range components {
-		// Opt-in components only install when explicitly enabled in the stack
-		// config (e.g. components.gateway-controller.enabled: true).
-		if optInComponents[comp.name] && !componentEnabled(cfg, comp.name) {
+		// Toggleable components install by default and can be disabled explicitly.
+		if toggleableComponents[comp.name] && !componentEnabled(cfg, comp.name) {
 			fmt.Printf("\n[%d/%d] %s: ⊝ disabled (set components.%s.enabled: true to install)\n",
 				i+1, len(components), comp.name, comp.name)
 			continue
@@ -1000,14 +1038,23 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 
 		// Check if already installed
 		isInstalled := comp.checkFunc(cfg.SetupState)
-		isK8sComponent := k8sComponents[comp.name]
 
 		if isInstalled {
-			if upgrade && isK8sComponent {
+			if upgrade && componentUpgradesAllowed(cfg, comp.name) {
 				fmt.Printf("\n[%d/%d] Upgrading %s...\n", i+1, len(components), comp.name)
 			} else {
-				fmt.Printf("\n[%d/%d] %s: ✓ Already installed (skipping)\n", i+1, len(components), comp.name)
-				// DNS is installed but ensure zones exist (sync config with reality)
+				reason := "already installed"
+				if upgrade && !componentUpgradesAllowed(cfg, comp.name) {
+					reason = "upgrades disabled by components." + comp.name + ".allow_upgrades"
+				}
+				fmt.Printf("\n[%d/%d] %s: ✓ %s (skipping)\n", i+1, len(components), comp.name, reason)
+				// Reconcile policy settings even when chart upgrades are disabled.
+				if comp.name == "kyverno" {
+					if err := reconcileConfiguredPolicies(ctx, cfg); err != nil {
+						return err
+					}
+				}
+				// DNS is installed but ensure zones exist (sync config with reality).
 				if comp.name == "dns" {
 					configDir, err := config.GetConfigDir()
 					if err != nil {
@@ -1018,9 +1065,9 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 					}
 				}
 				// K3s is installed but ensure registries.yaml is up to date
-				if comp.name == "k3s" {
+				if comp.name == "k3s" && (!upgrade || !componentUpgradesAllowed(cfg, comp.name)) {
 					fmt.Println("  Syncing K3s registry configuration...")
-					if err := installK3sCluster(ctx, cfg); err != nil {
+					if err := installK3sCluster(ctx, cfg, false); err != nil {
 						return fmt.Errorf("failed to sync K3s registries: %w", err)
 					}
 				}
@@ -1031,7 +1078,7 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 		}
 
 		// Install/upgrade the component
-		if err := installSingleComponent(ctx, cfg, comp.name); err != nil {
+		if err := installSingleComponent(ctx, cfg, comp.name, upgrade && isInstalled); err != nil {
 			return fmt.Errorf("%s installation failed: %w", comp.name, err)
 		}
 
@@ -1067,6 +1114,36 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 	return nil
 }
 
+func componentMarkedInstalled(cfg *config.Config, componentName string) bool {
+	componentConfig, ok := cfg.Components[componentName]
+	if !ok {
+		return false
+	}
+	installed, ok := componentConfig.Config["installed"].(bool)
+	return ok && installed
+}
+
+func componentUpgradesAllowed(cfg *config.Config, componentName string) bool {
+	componentConfig, ok := cfg.Components[componentName]
+	if !ok {
+		return true
+	}
+	return componentConfig.UpgradesAllowed()
+}
+
+// applyComponentVersion passes an exceptional version pin to a component at
+// runtime. An omitted version lets the component use the version supported by
+// the current Foundry release.
+func applyComponentVersion(cfg *config.Config, componentName string, runtimeConfig component.ComponentConfig) {
+	componentConfig, ok := cfg.Components[componentName]
+	if !ok || componentConfig.Version == nil {
+		return
+	}
+	if version := strings.TrimSpace(*componentConfig.Version); version != "" {
+		runtimeConfig["version"] = version
+	}
+}
+
 // installK8sComponent installs a Kubernetes component using the cluster kubeconfig
 func installK8sComponent(ctx context.Context, cfg *config.Config, componentName string, comp component.Component) error {
 	fmt.Printf("  Installing %s to Kubernetes cluster...\n", componentName)
@@ -1100,6 +1177,8 @@ func installK8sComponent(ctx context.Context, cfg *config.Config, componentName 
 	switch componentName {
 	case "gateway-api":
 		componentWithClients = gatewayapi.NewComponent(k8sClient)
+	case "kyverno":
+		componentWithClients = kyvernocomponent.NewComponent(helmClient, k8sClient)
 	case "contour":
 		componentWithClients = contour.NewComponent(helmClient, k8sClient)
 	case "gateway-controller":
@@ -1137,14 +1216,19 @@ func installK8sComponent(ctx context.Context, cfg *config.Config, componentName 
 		componentConfig["k8s_client"] = k8sClient
 	}
 
+	if componentName == "kyverno" {
+		if configured, ok := cfg.Components["kyverno"]; ok {
+			for key, value := range configured.Config {
+				componentConfig[key] = value
+			}
+		}
+		applyComponentVersion(cfg, componentName, componentConfig)
+		componentConfig["policies"] = config.PolicySelections(cfg.Policies)
+	}
+
 	// Pass cluster VIP and domain to Contour for LoadBalancer and Gateway configuration
 	if componentName == "contour" {
-		if cfg.Cluster.VIP != "" {
-			componentConfig["cluster_vip"] = cfg.Cluster.VIP
-		}
-		if cfg.Cluster.PrimaryDomain != "" {
-			componentConfig["gateway_domain"] = cfg.Cluster.PrimaryDomain
-		}
+		componentConfig = buildContourConfig(cfg)
 	}
 
 	// Pass DNS provider config to external-dns
@@ -1187,6 +1271,7 @@ func installK8sComponent(ctx context.Context, cfg *config.Config, componentName 
 	if componentName == "gateway-controller" {
 		componentConfig = buildGatewayControllerConfig(cfg)
 	}
+	applyComponentVersion(cfg, componentName, componentConfig)
 
 	// Install the component
 	if err := componentWithClients.Install(ctx, componentConfig); err != nil {
@@ -1229,6 +1314,9 @@ func installK8sComponent(ctx context.Context, cfg *config.Config, componentName 
 // upgradeStorageWithServiceMonitor upgrades storage (Longhorn) to enable ServiceMonitor
 // after Prometheus has been installed and the CRD is available
 func upgradeStorageWithServiceMonitor(ctx context.Context, cfg *config.Config, helmClient *helm.Client, k8sClient *k8s.Client) error {
+	if !componentUpgradesAllowed(cfg, "storage") {
+		return nil
+	}
 	// Only upgrade if storage backend is Longhorn
 	if cfg.Storage == nil || cfg.Storage.Backend != "longhorn" {
 		// Check component config too
@@ -1352,7 +1440,6 @@ resources:
 	} else {
 		componentConfig["values"] = defaultValues
 	}
-
 	return componentConfig
 }
 
@@ -1418,15 +1505,7 @@ persistence:
   defaultClass: true
   defaultClassReplicaCount: %d
   reclaimPolicy: Delete
-ingress:
-  enabled: true
-  ingressClassName: contour
-  host: %s
-  tls: true
-  tlsSecret: longhorn-tls
-  annotations:
-    cert-manager.io/cluster-issuer: foundry-ca-issuer
-`, replicaCount, replicaCount, ingressHost)
+`, replicaCount, replicaCount)
 
 	defaultValues := parseYAMLValues(defaultValuesYAML)
 
@@ -1457,6 +1536,7 @@ storageClass:
 	} else {
 		componentConfig["values"] = defaultValues
 	}
+	deleteNestedValue(componentConfig["values"].(map[string]interface{}), "ingress")
 
 	return componentConfig
 }
@@ -1536,7 +1616,7 @@ func buildSeaweedFSConfig(cfg *config.Config) component.ComponentConfig {
 	ingressHostS3 := fmt.Sprintf("s3.%s", cfg.Cluster.PrimaryDomain)
 
 	// Default Helm values for SeaweedFS (YAML format for readability)
-	defaultValuesYAML := fmt.Sprintf(`
+	defaultValuesYAML := `
 master:
   replicas: 1
   persistence:
@@ -1554,25 +1634,9 @@ filer:
   s3:
     enabled: true
     port: 8333
-  ingress:
-    enabled: true
-    className: contour
-    host: %s
-    tls: true
-    tlsSecretName: seaweedfs-filer-tls
-    annotations:
-      cert-manager.io/cluster-issuer: foundry-ca-issuer
 s3:
   enabled: true
-  ingress:
-    enabled: true
-    className: contour
-    host: %s
-    tls: true
-    tlsSecretName: seaweedfs-s3-tls
-    annotations:
-      cert-manager.io/cluster-issuer: foundry-ca-issuer
-`, ingressHostFiler, ingressHostS3)
+`
 
 	defaultValues := parseYAMLValues(defaultValuesYAML)
 
@@ -1594,6 +1658,9 @@ s3:
 	} else {
 		componentConfig["values"] = defaultValues
 	}
+	seaweedValues := componentConfig["values"].(map[string]interface{})
+	deleteNestedValue(seaweedValues, "filer", "ingress")
+	deleteNestedValue(seaweedValues, "s3", "ingress")
 
 	return componentConfig
 }
@@ -1682,17 +1749,6 @@ prometheus:
     ruleSelectorNilUsesHelmValues: false
     ruleSelector: {}
     ruleNamespaceSelector: {}
-  ingress:
-    enabled: true
-    ingressClassName: contour
-    hosts:
-      - %s
-    annotations:
-      cert-manager.io/cluster-issuer: foundry-ca-issuer
-    tls:
-      - hosts:
-          - %s
-        secretName: prometheus-tls
 alertmanager:
   enabled: false
 grafana:
@@ -1709,7 +1765,7 @@ prometheusOperator:
     requests:
       cpu: 100m
       memory: 128Mi
-`, retentionDays, storageClass, storageSize, ingressHost, ingressHost)
+`, retentionDays, storageClass, storageSize)
 
 	defaultValues := parseYAMLValues(defaultValuesYAML)
 
@@ -1729,6 +1785,7 @@ prometheusOperator:
 	} else {
 		componentConfig["values"] = defaultValues
 	}
+	deleteNestedValue(componentConfig["values"].(map[string]interface{}), "prometheus", "ingress")
 
 	return componentConfig
 }
@@ -1772,20 +1829,6 @@ singleBinary:
     storageClass: longhorn
 gateway:
   enabled: true
-  ingress:
-    enabled: true
-    ingressClassName: contour
-    hosts:
-      - host: %s
-        paths:
-          - path: /
-            pathType: Prefix
-    annotations:
-      cert-manager.io/cluster-issuer: foundry-ca-issuer
-    tls:
-      - hosts:
-          - %s
-        secretName: loki-gateway-tls
 # Disable unused components for SingleBinary mode
 read:
   replicas: 0
@@ -1793,7 +1836,7 @@ write:
   replicas: 0
 backend:
   replicas: 0
-`, seaweedfsEndpoint, seaweedfsRegion, accessKey, secretKey, ingressHost, ingressHost)
+`, seaweedfsEndpoint, seaweedfsRegion, accessKey, secretKey)
 
 	defaultValues := parseYAMLValues(defaultValuesYAML)
 
@@ -1817,6 +1860,7 @@ backend:
 	} else {
 		componentConfig["values"] = defaultValues
 	}
+	deleteNestedValue(componentConfig["values"].(map[string]interface{}), "gateway", "ingress")
 
 	return componentConfig
 }
@@ -1838,17 +1882,6 @@ persistence:
   enabled: true
   size: 5Gi
   storageClass: longhorn
-ingress:
-  enabled: true
-  ingressClassName: contour
-  hosts:
-    - %s
-  annotations:
-    cert-manager.io/cluster-issuer: foundry-ca-issuer
-  tls:
-    - hosts:
-        - %s
-      secretName: grafana-tls
 datasources:
   datasources.yaml:
     apiVersion: 1
@@ -1877,7 +1910,7 @@ dashboardProviders:
         editable: true
         options:
           path: /var/lib/grafana/dashboards/default
-`, ingressHost, ingressHost, prometheusURL, lokiURL)
+`, prometheusURL, lokiURL)
 
 	defaultValues := parseYAMLValues(defaultValuesYAML)
 
@@ -1897,6 +1930,7 @@ dashboardProviders:
 	} else {
 		componentConfig["values"] = defaultValues
 	}
+	deleteNestedValue(componentConfig["values"].(map[string]interface{}), "ingress")
 
 	return componentConfig
 }
@@ -1927,7 +1961,7 @@ initContainers:
     volumeMounts:
       - mountPath: /target
         name: plugins
-deployNodeAgent: false  # Disable node agent (not needed for S3)
+deployNodeAgent: false  # Enable filesystem backups with deploy_node_agent
 resources:
   requests:
     memory: 128Mi
@@ -1966,6 +2000,12 @@ schedules:
 		"schedule_name": "daily-backup",
 	}
 
+	// Pass the typed switch to the component parser. It takes precedence over
+	// values.deployNodeAgent, including when the user explicitly disables it.
+	if value, ok := cfg.Components["velero"].Config["deploy_node_agent"]; ok {
+		componentConfig["deploy_node_agent"] = value
+	}
+
 	// Merge user-provided values over defaults (user values take precedence)
 	if userValues := getUserValuesFromConfig(cfg, "velero"); userValues != nil {
 		componentConfig["values"] = mergeValues(defaultValues, userValues)
@@ -1977,7 +2017,7 @@ schedules:
 }
 
 // installSingleComponent installs a single component with proper configuration
-func installSingleComponent(ctx context.Context, cfg *config.Config, componentName string) error {
+func installSingleComponent(ctx context.Context, cfg *config.Config, componentName string, upgrade bool) error {
 	// Get component from registry
 	comp := component.Get(componentName)
 	if comp == nil {
@@ -1986,12 +2026,13 @@ func installSingleComponent(ctx context.Context, cfg *config.Config, componentNa
 
 	// K3s is special - use cluster init logic instead of component install
 	if componentName == "k3s" {
-		return installK3sCluster(ctx, cfg)
+		return installK3sCluster(ctx, cfg, upgrade)
 	}
 
 	// Kubernetes components are installed via kubeconfig, not SSH to a host
 	k8sComponents := map[string]bool{
 		"gateway-api":        true,
+		"kyverno":            true,
 		"contour":            true,
 		"gateway-controller": true,
 		"cert-manager":       true,
@@ -2032,6 +2073,7 @@ func installSingleComponent(ctx context.Context, cfg *config.Config, componentNa
 	if err != nil {
 		return fmt.Errorf("failed to build component config: %w", err)
 	}
+	applyComponentVersion(cfg, componentName, componentConfig)
 
 	// Install the component
 	fmt.Printf("  Installing %s...\n", componentName)
@@ -2151,12 +2193,12 @@ func buildComponentConfig(ctx context.Context, cfg *config.Config, componentName
 }
 
 // installK3sCluster initializes the K3s cluster using cluster init logic
-func installK3sCluster(ctx context.Context, cfg *config.Config) error {
+func installK3sCluster(ctx context.Context, cfg *config.Config, upgrade bool) error {
 	fmt.Println("  Initializing K3s cluster...")
 
 	// Call the exported cluster initialization function
 	// This handles: tokens, control plane, nodes, VIP, kubeconfig
-	if err := clustercommands.InitializeCluster(ctx, cfg); err != nil {
+	if err := clustercommands.ReconcileCluster(ctx, cfg, clustercommands.ReconcileOptions{Upgrade: upgrade}); err != nil {
 		return fmt.Errorf("cluster initialization failed: %w", err)
 	}
 
@@ -2296,7 +2338,7 @@ func validateStackConfig(cfg *config.Config) error {
 
 // determineInstallationOrder returns components in dependency order
 func determineInstallationOrder() ([]string, error) {
-	// Stack installation order (as defined in Phase 2):
+	// Preserve the bootstrap order for services that provide later inputs.
 	// 1. Network validation (not a component, done separately)
 	// 2. OpenBAO
 	// 3. PowerDNS (dns)
@@ -2730,13 +2772,10 @@ func setupHostSSHKey(h *config.Host, nonInteractive bool) error {
 		return fmt.Errorf("cannot setup SSH key in non-interactive mode (password required)")
 	}
 
-	fmt.Printf("  Password for %s@%s: ", h.User, h.Address)
-	passwordBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Println() // Newline after password
+	password, err := console.AskPassword(fmt.Sprintf("  Password for %s@%s: ", h.User, h.Address))
 	if err != nil {
-		return fmt.Errorf("failed to read password: %w", err)
+		return err
 	}
-	password = string(passwordBytes)
 
 	// Test SSH connection with password
 	fmt.Println("  Testing SSH connection with password...")
@@ -3049,13 +3088,10 @@ func getRootPasswordWithCache(executor sudo.CommandExecutor, user string, cached
 	}
 
 	// Prompt for password
-	fmt.Print(promptMessage)
-	passwordBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Println()
+	password, err := console.AskPassword(promptMessage)
 	if err != nil {
-		return "", fmt.Errorf("failed to read root password: %w", err)
+		return "", err
 	}
-	password := string(passwordBytes)
 
 	// Try the new password
 	if err := sudo.SetupSudo(executor, user, password); err != nil {
@@ -3126,6 +3162,22 @@ func mergeValues(defaults, userValues map[string]interface{}) map[string]interfa
 	return result
 }
 
+// deleteNestedValue removes a chart value that Foundry no longer supports.
+func deleteNestedValue(values map[string]interface{}, path ...string) {
+	if len(path) == 0 {
+		return
+	}
+	current := values
+	for _, key := range path[:len(path)-1] {
+		next, ok := current[key].(map[string]interface{})
+		if !ok {
+			return
+		}
+		current = next
+	}
+	delete(current, path[len(path)-1])
+}
+
 // saveComponentConfig saves the component config (including values) back to stack config
 func saveComponentConfig(cfg *config.Config, componentName string, componentConfig component.ComponentConfig) {
 	if cfg.Components == nil {
@@ -3148,6 +3200,8 @@ func saveComponentConfig(cfg *config.Config, componentName string, componentConf
 		"ssh_conn":       true,
 		"cluster_vip":    true, // Runtime derived from cluster config
 		"gateway_domain": true, // Runtime derived from cluster config
+		"version":        true, // Persisted by ComponentConfig.Version
+		"policies":       true, // Persisted in the top-level policy list
 	}
 
 	// Copy component config settings
@@ -3361,4 +3415,21 @@ func createZoneIfNotExists(client *dns.Client, zoneConfig dns.ZoneConfig, zoneTy
 		return dns.CreateInfrastructureZone(client, zoneConfig)
 	}
 	return dns.CreateKubernetesZone(client, zoneConfig)
+}
+
+// buildContourConfig retains saved settings and supplies cluster-owned values.
+func buildContourConfig(cfg *config.Config) component.ComponentConfig {
+	result := component.ComponentConfig{}
+	if configured, ok := cfg.Components["contour"]; ok {
+		for key, value := range configured.Config {
+			result[key] = value
+		}
+	}
+	if cfg.Cluster.VIP != "" {
+		result["cluster_vip"] = cfg.Cluster.VIP
+	}
+	if cfg.Cluster.PrimaryDomain != "" {
+		result["gateway_domain"] = cfg.Cluster.PrimaryDomain
+	}
+	return result
 }

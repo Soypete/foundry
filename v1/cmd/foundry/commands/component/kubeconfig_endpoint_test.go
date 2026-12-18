@@ -25,7 +25,6 @@ func cpHost(hostname, lanAddress, tailscaleAddress string) *host.Host {
 	return &host.Host{
 		Hostname:         hostname,
 		Address:          lanAddress,
-		NodeIP:           lanAddress,
 		TailscaleAddress: tailscaleAddress,
 		Port:             22,
 		User:             "root",
@@ -91,14 +90,12 @@ func TestKubeconfigClientEndpoint(t *testing.T) {
 			want: "",
 		},
 		{
-			// A single control plane cluster has no VIP, so the node's own
-			// address is the endpoint; it is the only one there is.
-			name: "falls back to the node address when no tailscale address or VIP",
+			name: "empty when no tailscale address or VIP",
 			cfg: &config.Config{
 				Cluster: config.ClusterConfig{VIP: ""},
 				Hosts:   []*host.Host{cpHost("blue1", endpointLAN, "")},
 			},
-			want: endpointLAN,
+			want: "",
 		},
 		{
 			name: "nil config is handled",

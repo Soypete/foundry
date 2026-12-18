@@ -28,6 +28,7 @@ func TestInitComponents(t *testing.T) {
 		"zot",
 		"k3s",
 		"gateway-api",
+		"kyverno",
 		"contour",
 		"gateway-controller",
 		"cert-manager",
@@ -70,6 +71,7 @@ func TestInitComponents_ComponentNames(t *testing.T) {
 		{name: "zot"},
 		{name: "k3s"},
 		{name: "gateway-api"},
+		{name: "kyverno"},
 		{name: "contour"},
 		{name: "gateway-controller"},
 		{name: "cert-manager"},
@@ -130,7 +132,7 @@ func TestInitComponents_Dependencies(t *testing.T) {
 		},
 		{
 			name:         "contour",
-			dependencies: []string{"k3s", "gateway-api"},
+			dependencies: []string{"k3s", "gateway-api", "cert-manager"},
 		},
 		{
 			name:         "gateway-controller",

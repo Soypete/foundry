@@ -3,10 +3,12 @@ package k3s
 import (
 	"context"
 	"fmt"
-	"net"
+	"regexp"
 
 	"github.com/catalystcommunity/foundry/v1/internal/component"
 )
+
+var versionPattern = regexp.MustCompile(`^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$`)
 
 // Component implements the component.Component interface for K3s
 type Component struct {
@@ -73,15 +75,6 @@ func ParseConfig(cfg component.ComponentConfig) (*Config, error) {
 	// Interface
 	if iface, ok := cfg.GetString("interface"); ok {
 		config.Interface = iface
-	}
-	if value, ok := cfg.GetString("node_ip"); ok {
-		config.NodeIP = value
-	}
-	if value, ok := cfg.GetString("flannel_iface"); ok {
-		config.FlannelIface = value
-	}
-	if value, ok := cfg.GetString("advertise_address"); ok {
-		config.AdvertiseAddress = value
 	}
 
 	// Cluster token
@@ -204,26 +197,18 @@ func ParseAdditionalRegistries(raw map[string]any) []AdditionalRegistry {
 }
 
 // Validate validates the K3s configuration
-//
-// An empty VIP is valid: a single control plane cluster deploys no kube-vip,
-// because a floating address with nothing to float between provides no
-// failover. When a VIP is configured, its format is still checked.
 func (c *Config) Validate() error {
-	if c.VIP != "" {
-		// Dereference AllowCGNATVIP pointer (defaults to false if nil)
-		allowCGNAT := c.AllowCGNATVIP != nil && *c.AllowCGNATVIP
-		if err := ValidateVIP(c.VIP, allowCGNAT); err != nil {
-			return fmt.Errorf("VIP validation failed: %w", err)
-		}
+	if c.Version != "" && c.Version != "latest" && !versionPattern.MatchString(c.Version) {
+		return fmt.Errorf("version %q is invalid", c.Version)
 	}
-	if c.NodeIP != "" && net.ParseIP(c.NodeIP) == nil {
-		return fmt.Errorf("node_ip must be an IP address")
+	if c.VIP == "" {
+		return fmt.Errorf("VIP is required")
 	}
-	if c.NodeIP != "" && c.NodeIP == c.VIP {
-		return fmt.Errorf("node_ip must differ from the API VIP")
-	}
-	if c.AdvertiseAddress != "" && net.ParseIP(c.AdvertiseAddress) == nil {
-		return fmt.Errorf("advertise_address must be an IP address")
+
+	// Dereference AllowCGNATVIP pointer (defaults to false if nil)
+	allowCGNAT := c.AllowCGNATVIP != nil && *c.AllowCGNATVIP
+	if err := ValidateVIP(c.VIP, allowCGNAT); err != nil {
+		return fmt.Errorf("VIP validation failed: %w", err)
 	}
 
 	// If joining an existing cluster, server URL is required

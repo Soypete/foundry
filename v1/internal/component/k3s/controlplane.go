@@ -5,11 +5,22 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/catalystcommunity/foundry/v1/internal/nodeconfig"
 )
 
 // JoinControlPlane joins an additional control plane node to an existing K3s cluster
 // This is used to add additional control plane nodes for HA configurations
 func JoinControlPlane(ctx context.Context, executor SSHExecutor, existingServerURL string, tokens *Tokens, cfg *Config) error {
+	return reconcileJoinedControlPlane(ctx, executor, existingServerURL, tokens, cfg, false)
+}
+
+// UpgradeJoinedControlPlane reconciles and upgrades an additional server.
+func UpgradeJoinedControlPlane(ctx context.Context, executor SSHExecutor, existingServerURL string, tokens *Tokens, cfg *Config) error {
+	return reconcileJoinedControlPlane(ctx, executor, existingServerURL, tokens, cfg, true)
+}
+
+func reconcileJoinedControlPlane(ctx context.Context, executor SSHExecutor, existingServerURL string, tokens *Tokens, cfg *Config, upgrade bool) error {
 	// Ensure we have the cluster token for control plane joins
 	if tokens == nil || tokens.ClusterToken == "" {
 		return fmt.Errorf("cluster token is required for joining control plane nodes")
@@ -31,6 +42,14 @@ func JoinControlPlane(ctx context.Context, executor SSHExecutor, existingServerU
 		return fmt.Errorf("config validation failed: %w", err)
 	}
 
+	// Fail fast if the memory cgroup is unavailable (common on Raspberry Pi OS)
+	if err := EnsureMemoryCgroup(executor); err != nil {
+		return err
+	}
+	if err := nodeconfig.EnsureInotifyInstances(executor); err != nil {
+		return err
+	}
+
 	// Check if K3s is already installed (idempotency)
 	isInstalled, err := IsK3sInstalled(executor)
 	if err != nil {
@@ -38,16 +57,30 @@ func JoinControlPlane(ctx context.Context, executor SSHExecutor, existingServerU
 	}
 
 	if isInstalled {
+		if err := reconcileVIPNetwork(ctx, executor, cfg, DefaultRetryConfig()); err != nil {
+			return fmt.Errorf("reconcile control-plane network: %w", err)
+		}
 		// K3s is already installed - apply updates idempotently
 		fmt.Println("   K3s already installed, applying updates...")
+		if upgrade {
+			currentVersion, err := GetInstalledVersion(executor)
+			if err != nil {
+				return err
+			}
+			upgradeCommands, err := GenerateK3sUpgradeCommands(cfg, currentVersion)
+			if err != nil {
+				return fmt.Errorf("unsafe K3s upgrade target: %w", err)
+			}
+			for step, upgradeCommand := range upgradeCommands {
+				fmt.Printf("   Applying K3s server upgrade step %d/%d...\n", step+1, len(upgradeCommands))
+				if err := withVIPSafeRestart(ctx, executor, cfg, upgradeCommand); err != nil {
+					return fmt.Errorf("K3s upgrade failed at step %d: %w", step+1, err)
+				}
+			}
+		}
 
 		// Track if we need to restart K3s
 		needsRestart := false
-		changed, err := updateNetworkConfig(executor, cfg, true)
-		if err != nil {
-			return fmt.Errorf("failed to update k3s network config: %w", err)
-		}
-		needsRestart = needsRestart || changed
 
 		// Update etcd config if configured (for virtualized environments)
 		if len(cfg.EtcdArgs) > 0 {
@@ -86,12 +119,8 @@ func JoinControlPlane(ctx context.Context, executor SSHExecutor, existingServerU
 		// Restart K3s if any config changed
 		if needsRestart {
 			fmt.Println("   Restarting k3s to apply config changes...")
-			if _, err := executor.Exec("sudo systemctl restart k3s"); err != nil {
+			if err := withVIPSafeRestart(ctx, executor, cfg, "sudo systemctl restart k3s"); err != nil {
 				return fmt.Errorf("failed to restart k3s: %w", err)
-			}
-			// Wait for k3s to be ready after restart
-			if err := waitForK3sReady(executor, DefaultRetryConfig()); err != nil {
-				return fmt.Errorf("k3s failed to become ready after restart: %w", err)
 			}
 		} else {
 			fmt.Println("   ✓ No config changes, skipping restart")
@@ -102,9 +131,6 @@ func JoinControlPlane(ctx context.Context, executor SSHExecutor, existingServerU
 	}
 
 	// Step 1: Configure DNS (if DNS servers provided)
-	if _, err := updateNetworkConfig(executor, cfg, true); err != nil {
-		return fmt.Errorf("failed to create k3s network config: %w", err)
-	}
 	if len(cfg.DNSServers) > 0 {
 		if err := configureDNS(executor, cfg.DNSServers); err != nil {
 			return fmt.Errorf("failed to configure DNS: %w", err)

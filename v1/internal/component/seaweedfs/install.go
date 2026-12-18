@@ -2,16 +2,24 @@ package seaweedfs
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/catalystcommunity/foundry/v1/internal/component/gatewayroute"
 	"github.com/catalystcommunity/foundry/v1/internal/helm"
+	"github.com/catalystcommunity/foundry/v1/internal/k8s"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 const (
 	seaweedfsRepoName = "seaweedfs"
 	seaweedfsRepoURL  = "https://seaweedfs.github.io/seaweedfs/helm"
 	seaweedfsChart    = "seaweedfs/seaweedfs"
+	seaweedfsS3Secret = "foundry-seaweedfs-s3"
 )
 
 // Install installs SeaweedFS using Helm
@@ -21,6 +29,8 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 	}
 	if cfg == nil {
 		cfg = DefaultConfig()
+		cfg.AccessKey = generateRandomKey(16)
+		cfg.SecretKey = generateRandomKey(32)
 	}
 
 	// Check for ServiceMonitor CRD if ServiceMonitor is enabled
@@ -40,6 +50,31 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 
 	fmt.Println("  Installing SeaweedFS...")
 
+	// SeaweedFS must know the same S3 credentials that Foundry gives to
+	// dependent components. Apply the Secret before Helm renders the workload.
+	if cfg.S3Enabled {
+		if k8sClient == nil {
+			return fmt.Errorf("kubernetes client cannot be nil when S3 is enabled")
+		}
+		if err := k8sClient.CreateNamespace(ctx, cfg.Namespace); err != nil && !k8serrors.IsAlreadyExists(err) {
+			return fmt.Errorf("failed to create namespace for S3 credentials: %w", err)
+		}
+		var existingS3Config []byte
+		existingSecret, err := k8sClient.GetSecret(ctx, cfg.Namespace, seaweedfsS3Secret)
+		if err == nil && existingSecret != nil {
+			existingS3Config = existingSecret.Data["seaweedfs_s3_config"]
+		} else if err != nil && !k8serrors.IsNotFound(err) {
+			return fmt.Errorf("failed to read existing S3 credentials secret: %w", err)
+		}
+		secretManifest, err := buildS3SecretManifest(cfg, existingS3Config)
+		if err != nil {
+			return fmt.Errorf("failed to build S3 credentials secret: %w", err)
+		}
+		if err := k8sClient.ApplyManifest(ctx, secretManifest); err != nil {
+			return fmt.Errorf("failed to apply S3 credentials secret: %w", err)
+		}
+	}
+
 	// Check current state from Kubernetes
 	var releaseExists bool
 	var releaseStatus string
@@ -54,24 +89,18 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 		}
 	}
 
-	// Step 1: Handle Helm release
-	if releaseExists && releaseStatus == "deployed" {
-		// Already deployed and healthy - skip helm operations
-		fmt.Println("  ✓ SeaweedFS helm release already deployed")
-	} else if releaseExists {
-		// Exists but not healthy - try to upgrade/repair
+	// Step 1: Reconcile the Helm release.
+	if err := helmClient.AddRepo(ctx, helm.RepoAddOptions{
+		Name:        seaweedfsRepoName,
+		URL:         seaweedfsRepoURL,
+		ForceUpdate: true,
+	}); err != nil {
+		return fmt.Errorf("failed to add helm repository: %w", err)
+	}
+
+	values := buildHelmValues(cfg)
+	if releaseExists {
 		fmt.Printf("  Upgrading SeaweedFS (current status: %s)...\n", releaseStatus)
-
-		// Add Helm repository
-		if err := helmClient.AddRepo(ctx, helm.RepoAddOptions{
-			Name:        seaweedfsRepoName,
-			URL:         seaweedfsRepoURL,
-			ForceUpdate: true,
-		}); err != nil {
-			return fmt.Errorf("failed to add helm repository: %w", err)
-		}
-
-		values := buildHelmValues(cfg)
 		if err := helmClient.Upgrade(ctx, helm.UpgradeOptions{
 			ReleaseName: "seaweedfs",
 			Namespace:   cfg.Namespace,
@@ -89,17 +118,6 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 			return fmt.Errorf("failed to upgrade seaweedfs (manual intervention required): %w", err)
 		}
 	} else {
-		// Not installed - do fresh install
-		// Add Helm repository
-		if err := helmClient.AddRepo(ctx, helm.RepoAddOptions{
-			Name:        seaweedfsRepoName,
-			URL:         seaweedfsRepoURL,
-			ForceUpdate: true,
-		}); err != nil {
-			return fmt.Errorf("failed to add helm repository: %w", err)
-		}
-
-		values := buildHelmValues(cfg)
 		if err := helmClient.Install(ctx, helm.InstallOptions{
 			ReleaseName:     "seaweedfs",
 			Namespace:       cfg.Namespace,
@@ -114,25 +132,24 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 		}
 	}
 
-	// Step 2: Verify pods are running (only if we did install/upgrade)
-	if k8sClient != nil && !(releaseExists && releaseStatus == "deployed") {
+	if err := reconcileGatewayRoutes(ctx, k8sClient, cfg); err != nil {
+		return err
+	}
+
+	// Step 2: Verify pods are running.
+	if k8sClient != nil {
 		if err := verifyInstallation(ctx, k8sClient, cfg.Namespace); err != nil {
 			return fmt.Errorf("installation verification failed: %w", err)
 		}
 	}
 
-	// Step 3: Create buckets if needed
-	// Skip if release was already deployed (buckets were created on first install)
+	// Step 3: Ensure configured buckets exist on every reconciliation.
 	if len(cfg.Buckets) > 0 && k8sClient != nil {
-		if releaseExists && releaseStatus == "deployed" {
-			fmt.Println("  ✓ S3 buckets already configured (skipping)")
-		} else {
-			fmt.Printf("  Creating S3 buckets: %v\n", cfg.Buckets)
-			if err := createBuckets(ctx, k8sClient, cfg); err != nil {
-				return fmt.Errorf("failed to create buckets: %w", err)
-			}
-			fmt.Println("  S3 buckets created successfully")
+		fmt.Printf("  Ensuring S3 buckets exist: %v\n", cfg.Buckets)
+		if err := createBuckets(ctx, k8sClient, cfg); err != nil {
+			return fmt.Errorf("failed to create buckets: %w", err)
 		}
+		fmt.Println("  S3 buckets are ready")
 	}
 
 	fmt.Println("  SeaweedFS installed successfully")
@@ -230,7 +247,7 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 	s3Config := map[string]interface{}{
 		"enabled":    cfg.S3Enabled,
 		"port":       cfg.S3Port,
-		"enableAuth": false, // Auth configured via secret if needed
+		"enableAuth": cfg.S3Enabled,
 		"resources": map[string]interface{}{
 			"requests": map[string]interface{}{
 				"memory": "128Mi",
@@ -241,43 +258,16 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 			},
 		},
 	}
-
-	// S3 ingress configuration
-	if cfg.IngressEnabled && cfg.IngressHostS3 != "" {
-		s3Config["ingress"] = map[string]interface{}{
-			"enabled":   true,
-			"className": "contour",
-			"host":      cfg.IngressHostS3,
-			"annotations": map[string]interface{}{
-				"cert-manager.io/cluster-issuer": "foundry-ca-issuer",
-			},
-			"tls": []map[string]interface{}{
-				{
-					"hosts":      []string{cfg.IngressHostS3},
-					"secretName": "seaweedfs-s3-tls",
-				},
-			},
-		}
+	if cfg.S3Enabled {
+		s3Config["existingConfigSecret"] = seaweedfsS3Secret
 	}
+
+	// Foundry reconciles S3 Gateway API routes after the chart installation.
+	s3Config["ingress"] = map[string]interface{}{"enabled": false}
 	values["s3"] = s3Config
 
-	// Filer ingress configuration
-	if cfg.IngressEnabled && cfg.IngressHostFiler != "" {
-		filerConfig["ingress"] = map[string]interface{}{
-			"enabled":   true,
-			"className": "contour",
-			"host":      cfg.IngressHostFiler,
-			"annotations": map[string]interface{}{
-				"cert-manager.io/cluster-issuer": "foundry-ca-issuer",
-			},
-			"tls": []map[string]interface{}{
-				{
-					"hosts":      []string{cfg.IngressHostFiler},
-					"secretName": "seaweedfs-filer-tls",
-				},
-			},
-		}
-	}
+	// Foundry reconciles Filer Gateway API routes after the chart installation.
+	filerConfig["ingress"] = map[string]interface{}{"enabled": false}
 
 	// Enable global monitoring with ServiceMonitors for Prometheus (if configured)
 	if cfg.ServiceMonitorEnabled {
@@ -291,55 +281,193 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 	return values
 }
 
+func reconcileGatewayRoutes(ctx context.Context, k8sClient K8sClient, cfg *Config) error {
+	httpRouteGVR := schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
+	if !cfg.IngressEnabled {
+		if k8sClient == nil {
+			return nil
+		}
+		for _, name := range []string{"seaweedfs-filer", "seaweedfs-filer-http-redirect", "seaweedfs-s3"} {
+			if err := k8sClient.DeleteResource(ctx, httpRouteGVR, cfg.Namespace, name); err != nil {
+				return fmt.Errorf("remove SeaweedFS Gateway API route %s: %w", name, err)
+			}
+		}
+		return nil
+	}
+	if k8sClient == nil {
+		return fmt.Errorf("kubernetes client is required to configure SeaweedFS Gateway API routes")
+	}
+
+	ownership := gatewayroute.Ownership{Component: "seaweedfs"}
+	routes := []map[string]interface{}{
+		gatewayroute.Backend(gatewayroute.BackendOptions{
+			Name:           "seaweedfs-filer",
+			Namespace:      cfg.Namespace,
+			Hostname:       cfg.IngressHostFiler,
+			ParentSections: []string{"https"},
+			ServiceName:    "seaweedfs-filer",
+			ServicePort:    8888,
+			Ownership:      ownership,
+		}),
+		gatewayroute.RedirectToHTTPS(gatewayroute.RedirectOptions{
+			Name:      "seaweedfs-filer-http-redirect",
+			Namespace: cfg.Namespace,
+			Hostname:  cfg.IngressHostFiler,
+			Ownership: ownership,
+		}),
+	}
+	if cfg.S3Enabled && cfg.IngressHostS3 != "" {
+		// S3 redirects can invalidate signed requests. Serve the API directly on
+		// both listeners and let clients select HTTP or HTTPS.
+		routes = append(routes, gatewayroute.Backend(gatewayroute.BackendOptions{
+			Name:           "seaweedfs-s3",
+			Namespace:      cfg.Namespace,
+			Hostname:       cfg.IngressHostS3,
+			ParentSections: []string{"http", "https"},
+			ServiceName:    "seaweedfs-s3",
+			ServicePort:    cfg.S3Port,
+			Ownership:      ownership,
+		}))
+	}
+
+	manifest, err := gatewayroute.Manifest(routes...)
+	if err != nil {
+		return fmt.Errorf("build SeaweedFS Gateway API routes: %w", err)
+	}
+	if err := k8sClient.ApplyManifest(ctx, manifest); err != nil {
+		return fmt.Errorf("apply SeaweedFS Gateway API routes: %w", err)
+	}
+	if !cfg.S3Enabled || cfg.IngressHostS3 == "" {
+		if err := k8sClient.DeleteResource(ctx, httpRouteGVR, cfg.Namespace, "seaweedfs-s3"); err != nil {
+			return fmt.Errorf("remove disabled SeaweedFS S3 Gateway API route: %w", err)
+		}
+	}
+	return nil
+}
+
+// buildS3SecretManifest returns a Kubernetes Secret with the S3 identity and
+// the individual keys that the bucket setup Job uses.
+func buildS3SecretManifest(cfg *Config, existingConfig []byte) (string, error) {
+	if cfg.AccessKey == "" || cfg.SecretKey == "" {
+		return "", fmt.Errorf("access_key and secret_key are required when S3 is enabled")
+	}
+
+	s3Config, err := mergeS3IdentityConfig(existingConfig, cfg.AccessKey, cfg.SecretKey)
+	if err != nil {
+		return "", err
+	}
+
+	manifest, err := json.Marshal(map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]interface{}{
+			"name":      seaweedfsS3Secret,
+			"namespace": cfg.Namespace,
+			"labels": map[string]string{
+				"app.kubernetes.io/managed-by": "foundry",
+				"app.kubernetes.io/name":       "seaweedfs",
+			},
+		},
+		"type": "Opaque",
+		"data": map[string]string{
+			"access_key":          base64.StdEncoding.EncodeToString([]byte(cfg.AccessKey)),
+			"secret_key":          base64.StdEncoding.EncodeToString([]byte(cfg.SecretKey)),
+			"seaweedfs_s3_config": base64.StdEncoding.EncodeToString(s3Config),
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(manifest), nil
+}
+
+func mergeS3IdentityConfig(existingConfig []byte, accessKey, secretKey string) ([]byte, error) {
+	config := make(map[string]interface{})
+	if len(existingConfig) > 0 {
+		if err := json.Unmarshal(existingConfig, &config); err != nil {
+			return nil, fmt.Errorf("existing SeaweedFS S3 configuration is invalid: %w", err)
+		}
+	}
+
+	identities := make([]interface{}, 0)
+	if existingIdentities, ok := config["identities"]; ok {
+		items, ok := existingIdentities.([]interface{})
+		if !ok {
+			return nil, fmt.Errorf("existing SeaweedFS S3 identities are invalid")
+		}
+		for _, item := range items {
+			identity, ok := item.(map[string]interface{})
+			if !ok {
+				return nil, fmt.Errorf("existing SeaweedFS S3 identity is invalid")
+			}
+			name, ok := identity["name"].(string)
+			if !ok || name == "" {
+				return nil, fmt.Errorf("existing SeaweedFS S3 identity name is invalid")
+			}
+			if name != "foundry-admin" {
+				identities = append(identities, identity)
+			}
+		}
+	}
+
+	identities = append(identities, map[string]interface{}{
+		"name": "foundry-admin",
+		"credentials": []interface{}{
+			map[string]interface{}{
+				"accessKey": accessKey,
+				"secretKey": secretKey,
+			},
+		},
+		"actions": []string{"Admin", "Read", "Write"},
+	})
+	config["identities"] = identities
+
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode SeaweedFS S3 configuration: %w", err)
+	}
+	return encoded, nil
+}
+
 // verifyInstallation verifies that SeaweedFS pods are running
 func verifyInstallation(ctx context.Context, k8sClient K8sClient, namespace string) error {
 	if k8sClient == nil {
 		return nil // Skip verification if no k8s client
 	}
 
-	// Wait for pods to be ready (up to 2 minutes)
+	// Wait for pods to be ready (up to 2 minutes).
 	timeout := time.After(2 * time.Minute)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	for {
+		pods, err := k8sClient.GetPods(ctx, namespace)
+		if err == nil && seaweedFSPodsRunning(pods) {
+			return nil
+		}
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-timeout:
 			return fmt.Errorf("timeout waiting for seaweedfs pods to be ready")
 		case <-ticker.C:
-			pods, err := k8sClient.GetPods(ctx, namespace)
-			if err != nil {
-				continue // Retry on error
-			}
-
-			if len(pods) == 0 {
-				continue // Wait for pods to appear
-			}
-
-			// Check if all pods are running
-			allRunning := true
-			seaweedfsPodFound := false
-			for _, pod := range pods {
-				if pod.Name == "" {
-					continue
-				}
-				// Check for seaweedfs pods specifically
-				if containsSubstring(pod.Name, "seaweedfs") {
-					seaweedfsPodFound = true
-					if pod.Status != "Running" {
-						allRunning = false
-						break
-					}
-				}
-			}
-
-			if seaweedfsPodFound && allRunning {
-				return nil
-			}
 		}
 	}
+}
+
+func seaweedFSPodsRunning(pods []*k8s.Pod) bool {
+	seaweedfsPodFound := false
+	for _, pod := range pods {
+		if pod.Name == "" || !containsSubstring(pod.Name, "seaweedfs") {
+			continue
+		}
+		seaweedfsPodFound = true
+		if pod.Status != "Running" {
+			return false
+		}
+	}
+	return seaweedfsPodFound
 }
 
 // containsSubstring checks if s contains substr
@@ -364,44 +492,56 @@ func createBuckets(ctx context.Context, k8sClient K8sClient, cfg *Config) error 
 	// Build the command to create all buckets
 	s3Endpoint := fmt.Sprintf("http://seaweedfs-s3.%s.svc.cluster.local:%d", cfg.Namespace, cfg.S3Port)
 
-	// Create a shell command that creates all buckets (semicolon separated)
-	bucketCommands := ""
-	for i, bucket := range cfg.Buckets {
-		if i > 0 {
-			bucketCommands += " && "
-		}
-		bucketCommands += fmt.Sprintf("aws s3 mb s3://%s --endpoint-url %s || true", bucket, s3Endpoint)
+	// A missing bucket is created. Any other command failure fails the Job.
+	bucketCommands := make([]string, 0, len(cfg.Buckets))
+	for _, bucket := range cfg.Buckets {
+		bucketCommands = append(bucketCommands, fmt.Sprintf(
+			"aws s3api head-bucket --bucket %s --endpoint-url %s >/dev/null 2>&1 || aws s3api create-bucket --bucket %s --endpoint-url %s",
+			shellQuote(bucket), shellQuote(s3Endpoint), shellQuote(bucket), shellQuote(s3Endpoint),
+		))
 	}
 
 	jobName := "seaweedfs-bucket-setup"
-	jobManifest := fmt.Sprintf(`apiVersion: batch/v1
-kind: Job
-metadata:
-  name: %s
-  namespace: %s
-spec:
-  ttlSecondsAfterFinished: 60
-  backoffLimit: 3
-  template:
-    spec:
-      restartPolicy: Never
-      containers:
-      - name: bucket-setup
-        image: amazon/aws-cli:2.15.0
-        env:
-        - name: AWS_ACCESS_KEY_ID
-          value: "%s"
-        - name: AWS_SECRET_ACCESS_KEY
-          value: "%s"
-        command: ["/bin/sh", "-c", "%s && echo done"]
-`, jobName, cfg.Namespace, cfg.AccessKey, cfg.SecretKey, bucketCommands)
+	job := map[string]interface{}{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata": map[string]interface{}{
+			"name":      jobName,
+			"namespace": cfg.Namespace,
+		},
+		"spec": map[string]interface{}{
+			"ttlSecondsAfterFinished": 60,
+			"backoffLimit":            3,
+			"template": map[string]interface{}{
+				"spec": map[string]interface{}{
+					"restartPolicy": "Never",
+					"containers": []interface{}{
+						map[string]interface{}{
+							"name":    "bucket-setup",
+							"image":   "amazon/aws-cli:2.15.0",
+							"command": []string{"/bin/sh", "-ec", strings.Join(bucketCommands, "\n")},
+							"env": []interface{}{
+								secretEnvironmentVariable("AWS_ACCESS_KEY_ID", "access_key"),
+								secretEnvironmentVariable("AWS_SECRET_ACCESS_KEY", "secret_key"),
+								map[string]interface{}{"name": "AWS_DEFAULT_REGION", "value": "us-east-1"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	jobManifest, err := json.Marshal(job)
+	if err != nil {
+		return fmt.Errorf("failed to build bucket setup job: %w", err)
+	}
 
 	// Delete any existing job with the same name
 	_ = k8sClient.DeleteJob(ctx, cfg.Namespace, jobName)
 	time.Sleep(2 * time.Second) // Give time for cleanup
 
 	// Create the job
-	if err := k8sClient.ApplyManifest(ctx, jobManifest); err != nil {
+	if err := k8sClient.ApplyManifest(ctx, string(jobManifest)); err != nil {
 		return fmt.Errorf("failed to create bucket setup job: %w", err)
 	}
 
@@ -414,4 +554,20 @@ spec:
 	_ = k8sClient.DeleteJob(ctx, cfg.Namespace, jobName)
 
 	return nil
+}
+
+func secretEnvironmentVariable(name, key string) map[string]interface{} {
+	return map[string]interface{}{
+		"name": name,
+		"valueFrom": map[string]interface{}{
+			"secretKeyRef": map[string]interface{}{
+				"name": seaweedfsS3Secret,
+				"key":  key,
+			},
+		},
+	}
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }

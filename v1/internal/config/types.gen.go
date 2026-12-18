@@ -39,12 +39,11 @@ type DNSZone struct {
 
 // ClusterConfig represents a structured data type
 type ClusterConfig struct {
-	Name             string  `json:"name" yaml:"name"`
-	Domain           *string `json:"domain,omitempty" yaml:"domain,omitempty"`
-	PrimaryDomain    string  `json:"primary_domain" yaml:"primary_domain"`
-	VIP              string  `json:"vip" yaml:"vip"`
-	AllowCGNATVIP    *bool   `json:"allow_cgnat_vip,omitempty" yaml:"allow_cgnat_vip,omitempty"`
-	NetworkSubstrate string  `json:"network_substrate,omitempty" yaml:"network_substrate,omitempty"`
+	Name          string  `json:"name" yaml:"name"`
+	Domain        *string `json:"domain,omitempty" yaml:"domain,omitempty"`
+	PrimaryDomain string  `json:"primary_domain" yaml:"primary_domain"`
+	VIP           string  `json:"vip" yaml:"vip"`
+	AllowCGNATVIP *bool   `json:"allow_cgnat_vip,omitempty" yaml:"allow_cgnat_vip,omitempty"`
 }
 
 // ComponentMap is a type alias
@@ -52,9 +51,10 @@ type ComponentMap map[string]ComponentConfig
 
 // ComponentConfig represents a structured data type
 type ComponentConfig struct {
-	Version *string        `json:"version,omitempty" yaml:"version,omitempty"`
-	Hosts   []string       `json:"hosts,omitempty" yaml:"hosts,omitempty"`
-	Config  map[string]any `json:"config" yaml:",inline"`
+	Version       *string        `json:"version,omitempty" yaml:"version,omitempty"`
+	AllowUpgrades *bool          `json:"allow_upgrades,omitempty" yaml:"allow_upgrades,omitempty"`
+	Hosts         []string       `json:"hosts,omitempty" yaml:"hosts,omitempty"`
+	Config        map[string]any `json:"config" yaml:",inline"`
 }
 
 // ObsConfig represents a structured data type
@@ -100,6 +100,13 @@ type TrueNASConfig struct {
 	APIKey string `json:"api_key" yaml:"api_key"`
 }
 
+// PolicyConfig represents a structured data type
+type PolicyConfig struct {
+	Name     string  `json:"name" yaml:"name"`
+	State    string  `json:"state" yaml:"state"`
+	Manifest *string `json:"manifest,omitempty" yaml:"manifest,omitempty"`
+}
+
 // Config represents a structured data type
 type Config struct {
 	Network       *NetworkConfig    `json:"network,omitempty" yaml:"network,omitempty"`
@@ -109,6 +116,7 @@ type Config struct {
 	Observability *ObsConfig        `json:"observability,omitempty" yaml:"observability,omitempty"`
 	Storage       *StorageConfig    `json:"storage,omitempty" yaml:"storage,omitempty"`
 	Management    *ManagementConfig `json:"management,omitempty" yaml:"management,omitempty"`
+	Policies      []PolicyConfig    `json:"policies,omitempty" yaml:"policies,omitempty"`
 	Hosts         []*host.Host      `json:"hosts" yaml:"hosts"`
 	SetupState    *setup.SetupState `json:"setup_state" yaml:"setup_state"`
 }

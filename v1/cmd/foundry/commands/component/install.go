@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	clustercommands "github.com/catalystcommunity/foundry/v1/cmd/foundry/commands/cluster"
 	"github.com/catalystcommunity/foundry/v1/internal/component"
 	"github.com/catalystcommunity/foundry/v1/internal/component/certmanager"
 	"github.com/catalystcommunity/foundry/v1/internal/component/contour"
@@ -32,7 +34,6 @@ import (
 	"github.com/catalystcommunity/foundry/v1/internal/helm"
 	"github.com/catalystcommunity/foundry/v1/internal/host"
 	"github.com/catalystcommunity/foundry/v1/internal/k8s"
-	"github.com/catalystcommunity/foundry/v1/internal/network"
 	"github.com/catalystcommunity/foundry/v1/internal/secrets"
 	"github.com/catalystcommunity/foundry/v1/internal/ssh"
 	"github.com/urfave/cli/v3"
@@ -69,12 +70,12 @@ var InstallCommand = &cli.Command{
 The component will be installed according to the configuration in ~/.foundry/stack.yaml.
 
 Examples:
-  # Phase 2 (container-based) components:
+  # Components that run on infrastructure hosts:
   foundry component install openbao
   foundry component install dns
   foundry component install zot
 
-  # Phase 3 (Kubernetes-based) components:
+  # Components that run in Kubernetes:
   foundry component install storage --backend local-path
   foundry component install seaweedfs
   foundry component install prometheus
@@ -181,7 +182,7 @@ func runInstall(ctx context.Context, cmd *cli.Command) error {
 		return installK8sComponent(ctx, cmd, name, stackConfig, dryRun, version)
 	}
 
-	// SSH-based component installation (Phase 2 components)
+	// These components run directly on infrastructure hosts.
 	return installSSHComponent(ctx, cmd, name, stackConfig, dryRun, version)
 }
 
@@ -235,10 +236,10 @@ func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, sta
 		cfg["version"] = version
 	}
 
-	// Add cluster VIP for components that need it
-	if stackConfig.Cluster.VIP != "" {
-		cfg["cluster_vip"] = stackConfig.Cluster.VIP
-	}
+	// Add cluster settings that components derive at runtime. These values do
+	// not belong in the component block because the cluster owns them.
+	applyClusterRuntimeValues(stackConfig, name, cfg)
+	applyConfiguredComponentValues(stackConfig, name, cfg)
 
 	// Tailscale is wired by hand rather than through the Component interface:
 	// it needs OpenBAO for its OAuth credentials in addition to Helm and
@@ -418,6 +419,42 @@ func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, sta
 	}
 
 	return nil
+}
+
+// applyClusterRuntimeValues passes cluster-owned values to components that
+// need them. Component settings cannot replace these values.
+func applyClusterRuntimeValues(stackConfig *config.Config, name string, runtimeConfig component.ComponentConfig) {
+	if stackConfig == nil {
+		return
+	}
+	if stackConfig.Cluster.VIP != "" {
+		runtimeConfig["cluster_vip"] = stackConfig.Cluster.VIP
+	}
+	if name == "contour" && stackConfig.Cluster.PrimaryDomain != "" {
+		runtimeConfig["gateway_domain"] = stackConfig.Cluster.PrimaryDomain
+	}
+}
+
+// applyConfiguredComponentValues adds the component settings from the stack
+// file. Explicit command values take precedence over the stack settings.
+func applyConfiguredComponentValues(stackConfig *config.Config, name string, runtimeConfig component.ComponentConfig) {
+	if stackConfig == nil {
+		return
+	}
+	configured, ok := stackConfig.Components[name]
+	if !ok {
+		return
+	}
+	for key, value := range configured.Config {
+		if _, exists := runtimeConfig[key]; !exists {
+			runtimeConfig[key] = value
+		}
+	}
+	if configured.Version != nil {
+		if _, exists := runtimeConfig["version"]; !exists {
+			runtimeConfig["version"] = *configured.Version
+		}
+	}
 }
 
 // resolveSecretRefs walks a nested config value and replaces any string that is a
@@ -609,10 +646,10 @@ func installSSHComponent(ctx context.Context, cmd *cli.Command, name string, sta
 
 		fmt.Printf("Target host: %s (%s)\n", targetHost.Hostname, targetHost.Address)
 
-		// Dry-run takes the same path so the printed plan reflects the hosts
-		// that would really be contacted; the connector is never invoked.
-		allNodes := cmd.Bool("all-nodes")
-		if err := installK3sComponent(ctx, stackConfig, sshNodeConnector(stackConfig), dryRun, allNodes); err != nil {
+		if cmd.Bool("all-nodes") {
+			fmt.Println("Note: --all-nodes is no longer needed; k3s reconciliation always covers every cluster node")
+		}
+		if err := installK3sComponent(ctx, stackConfig, clustercommands.ReconcileCluster, dryRun); err != nil {
 			return err
 		}
 		if dryRun {
@@ -751,77 +788,30 @@ func installSSHComponent(ctx context.Context, cmd *cli.Command, name string, sta
 	return nil
 }
 
-// k3sNodeConnector opens an executor for a single cluster node. The returned
-// close func releases the underlying connection. Injected so tests can drive
-// installK3sComponent without real SSH.
-type k3sNodeConnector func(h *host.Host) (k3s.SSHExecutor, func(), error)
+// clusterReconciler reconciles every K3s node of a cluster. Injected so tests
+// can drive installK3sComponent without SSH or OpenBAO.
+type clusterReconciler func(ctx context.Context, cfg *config.Config, options clustercommands.ReconcileOptions) error
 
-// sshNodeConnector is the production connector: it dials each node over SSH.
-func sshNodeConnector(stackConfig *config.Config) k3sNodeConnector {
-	return func(h *host.Host) (k3s.SSHExecutor, func(), error) {
-		conn, err := connectToHost(h, stackConfig)
-		if err != nil {
-			return nil, nil, err
-		}
-		return &sshExecutorAdapter{conn: conn}, func() { conn.Close() }, nil
-	}
-}
-
-// k3sClusterHosts returns every cluster node (control plane first, then workers).
-func k3sClusterHosts(stackConfig *config.Config) []*host.Host {
-	cpHosts := stackConfig.GetClusterControlPlaneHosts()
-	workerHosts := stackConfig.GetClusterWorkerHosts()
-
-	// Copy rather than append onto cpHosts, whose backing array may have spare
-	// capacity that append would overwrite.
-	allHosts := make([]*host.Host, 0, len(cpHosts)+len(workerHosts))
-	allHosts = append(allHosts, cpHosts...)
-	allHosts = append(allHosts, workerHosts...)
-	return allHosts
-}
-
-// installK3sComponent handles k3s component installation/repair via SSH
-// It configures registries.yaml and other node-level settings.
-// Each node is contacted over its own connection, so --all-nodes genuinely
-// reconciles workers rather than repeating work on the control plane.
-func installK3sComponent(ctx context.Context, stackConfig *config.Config, connect k3sNodeConnector, dryRun bool, allNodes bool) error {
-	cpHosts := stackConfig.GetClusterControlPlaneHosts()
-	allHosts := k3sClusterHosts(stackConfig)
-
-	if len(allHosts) == 0 {
+// installK3sComponent reconciles the K3s cluster through the same path as
+// 'foundry stack install': VIP interface isolation (foundry-vip), K3s
+// configuration with VIP-safe restarts, and kube-vip, on every cluster node.
+// It then re-points the stored kubeconfig at the client endpoint.
+func installK3sComponent(ctx context.Context, stackConfig *config.Config, reconcile clusterReconciler, dryRun bool) error {
+	if len(stackConfig.GetClusterHosts()) == 0 {
 		return fmt.Errorf("no cluster hosts configured")
 	}
-
-	targets := allHosts
-	if !allNodes {
-		// Default: process first control plane node only
-		if len(cpHosts) == 0 {
-			return fmt.Errorf("no control plane host configured for k3s")
-		}
-		targets = cpHosts[:1]
+	if len(stackConfig.GetClusterControlPlaneHosts()) == 0 {
+		return fmt.Errorf("no control plane host configured for k3s")
 	}
 
-	if allNodes {
-		verb := "Reconciling"
-		if dryRun {
-			verb = "Would reconcile"
+	if dryRun {
+		fmt.Println("\nWould reconcile the K3s cluster on every node:")
+		for _, h := range stackConfig.GetClusterHosts() {
+			fmt.Printf("  - %s (%s)\n", h.Hostname, h.Address)
 		}
-		fmt.Printf("%s registries.yaml on %d cluster nodes...\n", verb, len(targets))
-	}
-
-	for _, h := range targets {
-		if dryRun {
-			fmt.Printf("\nWould reconcile node: %s (%s)\n", h.Hostname, h.Address)
-		} else {
-			fmt.Printf("\nProcessing node: %s (%s)\n", h.Hostname, h.Address)
-		}
-		if err := reconcileK3sNodeWithConnector(ctx, stackConfig, h, connect, dryRun); err != nil {
-			return fmt.Errorf("failed to reconcile node %s: %w", h.Hostname, err)
-		}
-	}
-
-	if allNodes && !dryRun {
-		fmt.Println("\n✓ All nodes reconciled")
+		fmt.Println("Run 'foundry cluster network --dry-run' to preview the VIP interface isolation plan.")
+	} else if err := reconcile(ctx, stackConfig, clustercommands.ReconcileOptions{}); err != nil {
+		return fmt.Errorf("failed to reconcile the K3s cluster: %w", err)
 	}
 
 	if err := reconcileKubeconfigEndpoint(ctx, stackConfig, dryRun); err != nil {
@@ -1010,7 +1000,7 @@ func isSecretRef(value string) bool {
 // kubeconfigClientEndpoint returns the address remote clients should use to
 // reach the API server, derived from the first control plane host. Returns ""
 // when there is no cluster to point at, or when the host has no Tailscale
-// address, no VIP, and no usable node address.
+// address and no VIP is configured.
 func kubeconfigClientEndpoint(stackConfig *config.Config) string {
 	if stackConfig == nil {
 		return ""
@@ -1019,10 +1009,7 @@ func kubeconfigClientEndpoint(stackConfig *config.Config) string {
 	if len(cpHosts) == 0 {
 		return ""
 	}
-	// A host with no usable data plane address is reported by validation; here
-	// it simply contributes no fallback.
-	nodeIP, _ := cpHosts[0].K3sNodeIP()
-	return k3s.ClientEndpoint(cpHosts[0].TailscaleAddress, stackConfig.Cluster.VIP, nodeIP)
+	return k3s.ClientEndpoint(cpHosts[0].TailscaleAddress, stackConfig.Cluster.VIP)
 }
 
 // reconcileKubeconfigEndpoint re-points the stored kubeconfig at the address
@@ -1150,126 +1137,6 @@ func exportKubeconfig(ctx context.Context, client k3s.KubeconfigClient) error {
 	return nil
 }
 
-// reconcileK3sNodeWithConnector opens a per-node connection and reconciles it.
-// Dry-run needs no connection, so none is opened.
-func reconcileK3sNodeWithConnector(ctx context.Context, stackConfig *config.Config, h *host.Host, connect k3sNodeConnector, dryRun bool) error {
-	if dryRun {
-		return reconcileK3sNode(ctx, stackConfig, h, nil, true)
-	}
-
-	executor, closeConn, err := connect(h)
-	if err != nil {
-		return fmt.Errorf("failed to connect to host %s: %w", h.Hostname, err)
-	}
-	defer closeConn()
-
-	return reconcileK3sNode(ctx, stackConfig, h, executor, false)
-}
-
-// buildK3sNodeConfig assembles the k3s.Config applied to a node.
-// Interface is deliberately left unset: it names a NIC (e.g. eth0), not an
-// address, and is detected on the node itself when kube-vip needs it.
-func buildK3sNodeConfig(stackConfig *config.Config, h *host.Host) (*k3s.Config, error) {
-	substrate, err := network.NewSubstrate(stackConfig.Cluster.NetworkSubstrate)
-	if err != nil {
-		return nil, err
-	}
-	nodeIP, err := substrate.NodeAddress(h)
-	if err != nil {
-		return nil, err
-	}
-	if err := substrate.Validate(h, stackConfig.Cluster.VIP); err != nil {
-		return nil, err
-	}
-	// The VIP is only carried into the node config when kube-vip is actually
-	// deployed for it. A configured-but-undeployed VIP stays out, so a single
-	// control plane cluster does not recreate kube-vip on reconcile; it is still
-	// added to the certificate SANs from stackConfig.Cluster.VIP below.
-	k3sConfig := &k3s.Config{
-		NodeIP: nodeIP,
-	}
-	if stackConfig.VIPEnabled() {
-		k3sConfig.VIP = stackConfig.Cluster.VIP
-	} else if stackConfig.Cluster.VIP != "" {
-		k3sConfig.TLSSANs = append(k3sConfig.TLSSANs, stackConfig.Cluster.VIP)
-	}
-	k3sConfig.FlannelIface = h.FlannelInterface
-	if k3sConfig.FlannelIface == "" {
-		k3sConfig.FlannelIface = substrate.DefaultInterface()
-	}
-	k3sConfig.AdvertiseAddress = k3sConfig.NodeIP
-
-	// Parse additional registries from component config
-	if k3sCompCfg, exists := stackConfig.Components["k3s"]; exists {
-		k3sConfig.AdditionalRegistries = k3s.ParseAdditionalRegistries(k3sCompCfg.Config)
-	}
-
-	// Populate registry config if Zot is configured
-	zotAddr, err := stackConfig.GetPrimaryZotAddress()
-	if err == nil && zotAddr != "" {
-		k3s.PopulateRegistryConfig(k3sConfig, zotAddr)
-	} else if stackConfig.SetupState != nil && stackConfig.SetupState.ZotInstalled {
-		// Zot is installed but its address is unresolvable, so registries.yaml
-		// cannot be written for this node.
-		fmt.Printf("  ⚠ Warning: Zot is installed but its address could not be resolved - registries.yaml will not be written\n")
-	}
-
-	return k3sConfig, nil
-}
-
-// reconcileK3sNode reconciles a single k3s node's configuration.
-// executor must be connected to h; it may be nil when dryRun is true.
-func reconcileK3sNode(ctx context.Context, stackConfig *config.Config, h *host.Host, executor k3s.SSHExecutor, dryRun bool) error {
-	k3sConfig, err := buildK3sNodeConfig(stackConfig, h)
-	if err != nil {
-		return fmt.Errorf("unsafe k3s network identity for %s: %w", h.Hostname, err)
-	}
-
-	if dryRun {
-		fmt.Println("  [dry-run] Would apply k3s configuration:")
-		fmt.Print(k3s.IndentNetworkConfig(k3s.GenerateNetworkConfigYAML(k3sConfig, h.HasRole(host.RoleClusterControlPlane)), "    "))
-		if k3sConfig.RegistryConfig != "" {
-			fmt.Println("    - registries.yaml configuration present")
-		} else {
-			fmt.Println("    - no registries.yaml configuration")
-		}
-		return nil
-	}
-
-	isWorker := h.HasRole(host.RoleClusterWorker) && !h.HasRole(host.RoleClusterControlPlane)
-	// Check the correct service for this node role.
-	var isInstalled bool
-	if isWorker {
-		isInstalled, err = k3s.IsK3sAgentInstalled(executor)
-	} else {
-		isInstalled, err = k3s.IsK3sInstalled(executor)
-	}
-	if err != nil {
-		return fmt.Errorf("failed to check k3s status: %w", err)
-	}
-
-	if !isInstalled {
-		return fmt.Errorf("k3s is not installed on node %s - use 'foundry stack install' to install k3s", h.Hostname)
-	}
-	if err := k3s.ResolveNodeNetwork(executor, k3sConfig); err != nil {
-		return fmt.Errorf("failed to resolve node network: %w", err)
-	}
-
-	// Use the idempotent update path
-	fmt.Println("  Applying k3s configuration (idempotent update)...")
-	if isWorker {
-		err = k3s.UpdateK3sAgentConfig(ctx, executor, k3sConfig)
-	} else {
-		err = k3s.UpdateK3sConfig(ctx, executor, k3sConfig)
-	}
-	if err != nil {
-		return fmt.Errorf("failed to update k3s config: %w", err)
-	}
-
-	fmt.Printf("  ✓ Configuration applied to %s\n", h.Hostname)
-	return nil
-}
-
 // handleDNSRegistration handles bidirectional DNS record registration
 // - If DNS is being installed: look backward at installed components and create their records
 // - If another component is being installed: if DNS exists, self-register
@@ -1390,15 +1257,10 @@ func registerComponentDNS(ctx context.Context, componentName string, stackConfig
 			return fmt.Errorf("no Zot host configured: %w", err)
 		}
 	case "k8s":
-		// The API is reached at the VIP when one is deployed, and at the control
-		// plane node's own address otherwise.
-		ip, err = stackConfig.APIEndpoint()
-		if err != nil {
-			return fmt.Errorf("no K8s API endpoint configured: %w", err)
+		if stackConfig.Cluster.VIP == "" {
+			return fmt.Errorf("no K8s VIP configured")
 		}
-		if ip == "" {
-			return fmt.Errorf("no K8s API endpoint configured: no control plane host is defined")
-		}
+		ip = stackConfig.Cluster.VIP
 	default:
 		return fmt.Errorf("unknown component: %s", componentName)
 	}
@@ -1733,9 +1595,30 @@ func isDependencyInstalled(dep string, cfg *config.Config) bool {
 		return cfg.SetupState.ZotInstalled
 	case "k3s", "kubernetes":
 		return cfg.SetupState.K8sInstalled
+	case "gateway-api":
+		// Gateway API installs CRDs directly; it has no Helm release.
+		if !cfg.SetupState.K8sInstalled {
+			return false
+		}
+		dir, err := config.GetConfigDir()
+		if err != nil {
+			return false
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "kubeconfig"))
+		if err != nil {
+			return false
+		}
+		client, err := k8s.NewClientFromKubeconfig(data)
+		if err != nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		installed, _, err := gatewayapi.CheckCRDsInstalled(ctx, client)
+		return err == nil && installed
 	// K8s-based components - check via Helm release status
 	case "storage", "seaweedfs", "prometheus", "loki", "grafana", "external-dns", "velero",
-		"gateway-api", "contour", "cert-manager":
+		"contour", "cert-manager":
 		// First check if K3s is installed
 		if !cfg.SetupState.K8sInstalled {
 			return false
@@ -1779,7 +1662,6 @@ func isHelmReleaseInstalled(componentName string, cfg *config.Config) bool {
 		"grafana":      {"grafana", "grafana"},
 		"external-dns": {"external-dns", "external-dns"},
 		"velero":       {"velero", "velero"},
-		"gateway-api":  {"gateway-api", "gateway-system"},
 		"contour":      {"contour", "projectcontour"},
 		"cert-manager": {"cert-manager", "cert-manager"},
 	}

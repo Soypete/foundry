@@ -2,6 +2,8 @@ package contour
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -25,6 +27,12 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 	}
 	if cfg == nil {
 		cfg = DefaultConfig()
+	}
+	if err := cfg.validateResources(); err != nil {
+		return err
+	}
+	if err := cfg.validateEnvoyTimeouts(); err != nil {
+		return err
 	}
 
 	// Validate custom L4 listeners before touching the cluster
@@ -70,47 +78,30 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 	}
 
 	if existingRelease != nil {
-		if existingRelease.Status == "deployed" {
-			// Already deployed - upgrade to ensure latest configuration
-			// This is important for applying Gateway API configuration changes
-			fmt.Println("  Upgrading existing Contour deployment...")
-			if err := helmClient.Upgrade(ctx, helm.UpgradeOptions{
-				ReleaseName: "contour",
-				Namespace:   cfg.Namespace,
-				Chart:       contourChart,
-				Version:     cfg.Version,
-				Values:      values,
-				Wait:        true,
-				Timeout:     5 * time.Minute,
-			}); err != nil {
-				return fmt.Errorf("failed to upgrade contour: %w", err)
-			}
-		} else {
-			// Release exists but not deployed (failed, pending, etc.)
-			// Uninstall the failed release so we can reinstall cleanly
-			fmt.Printf("  Removing failed release (status: %s)...\n", existingRelease.Status)
-			if err := helmClient.Uninstall(ctx, helm.UninstallOptions{
-				ReleaseName: "contour",
-				Namespace:   cfg.Namespace,
-			}); err != nil {
-				return fmt.Errorf("failed to uninstall existing release: %w", err)
-			}
-			fmt.Println("  ✓ Failed release removed")
-
-			// Fresh install after removing failed release
-			if err := helmClient.Install(ctx, helm.InstallOptions{
-				ReleaseName:     "contour",
-				Namespace:       cfg.Namespace,
-				Chart:           contourChart,
-				Version:         cfg.Version,
-				Values:          values,
-				CreateNamespace: true,
-				Wait:            true,
-				Timeout:         5 * time.Minute,
-			}); err != nil {
-				return fmt.Errorf("failed to install contour: %w", err)
-			}
+		if existingRelease.Status != "deployed" && existingRelease.Status != "failed" {
+			return fmt.Errorf("Contour release is %s; wait for the current Helm operation before retrying", existingRelease.Status)
 		}
+		if cfg.CreateGateway {
+			// Keep Gateway mode active during the rollout, rather than restore
+			// it only after Helm has waited for all Envoy pods to drain.
+			if err := k8sClient.ApplyManifest(ctx, generateContourConfigurationManifest(cfg.Namespace, cfg.EnvoyTimeouts)); err != nil {
+				return fmt.Errorf("prepare Contour Gateway configuration: %w", err)
+			}
+			selectGatewayMode(values)
+		}
+		fmt.Println("  Upgrading existing Contour deployment...")
+		if err := helmClient.Upgrade(ctx, helm.UpgradeOptions{
+			ReleaseName: "contour",
+			Namespace:   cfg.Namespace,
+			Chart:       contourChart,
+			Version:     cfg.Version,
+			Values:      values,
+			Wait:        true,
+			Timeout:     15 * time.Minute,
+		}); err != nil {
+			return fmt.Errorf("failed to upgrade contour: %w", err)
+		}
+
 	} else {
 		// Fresh install
 		if err := helmClient.Install(ctx, helm.InstallOptions{
@@ -152,6 +143,13 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 	return nil
 }
 
+// selectGatewayMode uses the chart's supported configuration selector.
+func selectGatewayMode(values map[string]interface{}) {
+	controller := values["contour"].(map[string]interface{})
+	controller["configPath"] = false
+	controller["contourConfigName"] = "contour"
+}
+
 // patchContourForGatewayAPI patches the Contour deployment to use ContourConfiguration CRD
 // instead of the ConfigMap-based configuration. This is necessary because:
 // 1. The Helm chart adds --config-path by default
@@ -179,7 +177,8 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 
 	// Configure Contour
 	contourConfig := map[string]interface{}{
-		"replicas": cfg.ReplicaCount,
+		"replicaCount": cfg.ReplicaCount,
+		"resources":    containerResources(cfg.Values, "contour"),
 		// IngressClass configuration
 		"ingressClass": map[string]interface{}{
 			"create":  true,
@@ -190,6 +189,14 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 	// Note: Gateway API configuration is handled via ContourConfiguration CRD
 	// The deployment is patched after Helm install to use --contour-config-name
 	// instead of --config-path (see patchContourForGatewayAPI)
+	if cfg.CreateGateway {
+		// Contour reads its ContourConfiguration only at startup. A hash of the
+		// manifest in the pod template makes Helm roll the controller when the
+		// configuration (for example, the Envoy timeouts) changes.
+		contourConfig["podAnnotations"] = map[string]interface{}{
+			ContourConfigHashAnnotation: contourConfigurationHash(cfg),
+		}
+	}
 	values["contour"] = contourConfig
 
 	// Configure Envoy
@@ -219,8 +226,9 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 	}
 
 	envoyConfig := map[string]interface{}{
-		"replicas": cfg.EnvoyReplicaCount,
-		"service":  serviceConfig,
+		"replicaCount": cfg.EnvoyReplicaCount,
+		"service":      serviceConfig,
+		"resources":    containerResources(cfg.Values, "envoy"),
 	}
 
 	// Expose any custom L4 listeners. Each needs three things wired up:
@@ -330,7 +338,7 @@ func createGatewayResources(ctx context.Context, k8sClient K8sClient, cfg *Confi
 	fmt.Println("  ✓ GatewayClass 'contour' created")
 
 	// Create ContourConfiguration CRD to configure Gateway API support
-	contourConfigManifest := generateContourConfigurationManifest(cfg.Namespace)
+	contourConfigManifest := generateContourConfigurationManifest(cfg.Namespace, cfg.EnvoyTimeouts)
 	if err := k8sClient.ApplyManifest(ctx, contourConfigManifest); err != nil {
 		return fmt.Errorf("failed to create ContourConfiguration: %w", err)
 	}
@@ -385,9 +393,21 @@ spec:
 `
 }
 
+// ContourConfigHashAnnotation is the Contour pod annotation that holds the
+// hash of the ContourConfiguration manifest.
+const ContourConfigHashAnnotation = "foundry.catalystcommunity.io/contour-config-hash"
+
+// contourConfigurationHash returns a short hash of the ContourConfiguration
+// manifest that Foundry applies for cfg.
+func contourConfigurationHash(cfg *Config) string {
+	sum := sha256.Sum256([]byte(generateContourConfigurationManifest(cfg.Namespace, cfg.EnvoyTimeouts)))
+	return hex.EncodeToString(sum[:8])
+}
+
 // generateContourConfigurationManifest generates a ContourConfiguration CRD
-// to configure Contour for Gateway API support (static provisioning)
-func generateContourConfigurationManifest(namespace string) string {
+// to configure Contour for Gateway API support (static provisioning) and the
+// Envoy timeouts. A timeout that is not set is not written.
+func generateContourConfigurationManifest(namespace string, timeouts *ContourEnvoyTimeouts) string {
 	return fmt.Sprintf(`apiVersion: projectcontour.io/v1alpha1
 kind: ContourConfiguration
 metadata:
@@ -398,7 +418,7 @@ spec:
     gatewayRef:
       name: contour
       namespace: %s
-`, namespace, namespace)
+`, namespace, namespace) + envoyTimeoutsManifest(timeouts)
 }
 
 // generateGatewayCertificateManifest generates a Certificate resource for the Gateway's wildcard TLS
@@ -444,10 +464,13 @@ spec:
 
 	// Add HTTPS listener if TLS is configured
 	if withTLS && domain != "" {
-		manifest += fmt.Sprintf(`  - name: https
+		// Do not set a listener hostname. Contour excludes matching hostnames
+		// from the hostname-free HTTP listener when another listener claims
+		// them. Both the HTTP redirect routes and HTTPS backend routes must be
+		// able to use the same hostname.
+		manifest += `  - name: https
     port: 443
     protocol: HTTPS
-    hostname: "*.%s"
     tls:
       mode: Terminate
       certificateRefs:
@@ -455,7 +478,7 @@ spec:
     allowedRoutes:
       namespaces:
         from: All
-`, domain)
+`
 	}
 
 	// Add custom L4 listeners

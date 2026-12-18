@@ -10,6 +10,8 @@ import (
 	"github.com/catalystcommunity/foundry/v1/internal/k8s"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -260,12 +262,17 @@ func TestComponent_Install_NilHelmClient(t *testing.T) {
 	assert.Contains(t, err.Error(), "helm client cannot be nil")
 }
 
-func TestComponent_Upgrade_NotImplemented(t *testing.T) {
-	comp := NewComponent(nil, nil)
-	err := comp.Upgrade(context.Background(), component.ComponentConfig{})
+func TestComponent_Upgrade_ReconcilesInstallation(t *testing.T) {
+	helmClient := &mockHelmClient{}
+	k8sClient := &mockK8sClient{
+		pods:                    []*k8s.Pod{{Name: "seaweedfs-master-0", Status: "Running"}},
+		serviceMonitorCRDExists: true,
+	}
+	comp := NewComponent(helmClient, k8sClient)
+	err := comp.Upgrade(context.Background(), component.ComponentConfig{"s3_enabled": false})
 
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "not yet implemented")
+	require.NoError(t, err)
+	require.Len(t, helmClient.chartsInstalled, 1)
 }
 
 func TestComponent_Uninstall_NotImplemented(t *testing.T) {
@@ -327,19 +334,47 @@ func (m *mockHelmClient) Uninstall(ctx context.Context, opts helm.UninstallOptio
 type mockK8sClient struct {
 	pods                       []*k8s.Pod
 	podsErr                    error
+	secret                     *corev1.Secret
+	secretErr                  error
 	applyManifestErr           error
 	deleteJobErr               error
 	waitJobErr                 error
 	serviceMonitorCRDExists    bool
 	serviceMonitorCRDExistsErr error
+	manifests                  []string
+	createNamespaceErr         error
+	namespacesCreated          []string
+	deletedResources           []resourceDelete
+	deleteResourceErr          error
+}
+
+type resourceDelete struct {
+	gvr       schema.GroupVersionResource
+	namespace string
+	name      string
 }
 
 func (m *mockK8sClient) GetPods(ctx context.Context, namespace string) ([]*k8s.Pod, error) {
 	return m.pods, m.podsErr
 }
 
+func (m *mockK8sClient) GetSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
+	return m.secret, m.secretErr
+}
+
+func (m *mockK8sClient) CreateNamespace(ctx context.Context, name string) error {
+	m.namespacesCreated = append(m.namespacesCreated, name)
+	return m.createNamespaceErr
+}
+
 func (m *mockK8sClient) ApplyManifest(ctx context.Context, manifest string) error {
+	m.manifests = append(m.manifests, manifest)
 	return m.applyManifestErr
+}
+
+func (m *mockK8sClient) DeleteResource(ctx context.Context, gvr schema.GroupVersionResource, namespace, name string) error {
+	m.deletedResources = append(m.deletedResources, resourceDelete{gvr: gvr, namespace: namespace, name: name})
+	return m.deleteResourceErr
 }
 
 func (m *mockK8sClient) DeleteJob(ctx context.Context, namespace, name string) error {
