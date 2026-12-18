@@ -1,94 +1,55 @@
 # Tailscale Integration
 
-Foundry uses Tailscale for **external access to the cluster** — remote `kubectl`,
-ingress, and administration — while all internal cluster traffic stays on the
-physical LAN.
+Foundry uses Tailscale for **external access to the cluster**: remote `kubectl`
+and services exposed on the tailnet by the Tailscale Kubernetes operator, which
+Foundry installs and upgrades as the `tailscale` component.
 
-Treat the cluster as though there is no LAN to reach it from: everything coming
-from outside arrives over the tailnet.
+## Separate the VIP from the node address
 
-## The rule
+Foundry creates `foundry-vip`, a Linux macvlan interface, on each control plane.
+Kube-vip puts its API and service addresses on that interface. Foundry sets the
+K3s node address and Flannel interface separately, in a managed K3s config file
+(`/etc/rancher/k3s/config.yaml.d/90-foundry-network.yaml`). The startup helper
+creates `foundry-vip` before each K3s start, including automatic service
+restarts. Every cluster needs `cluster.vip`, including a single control plane,
+and the VIP must differ from every node address.
 
-**Cluster-internal networks never go on the tailnet.**
+For a node with a Tailscale InternalIP, Foundry keeps that address and uses
+`tailscale0` for Flannel. The macvlan parent must be an Ethernet interface with
+ARP. Foundry does not create a macvlan on `tailscale0`. A host without a suitable
+Ethernet interface cannot use this conversion.
 
-Pod addresses, Service ClusterIPs, and the API VIP are internal to the cluster
-data plane. Advertising any of them as a Tailscale subnet route puts cluster
-traffic on the overlay, which is the failure mode this integration exists to
-avoid. Foundry will not do it, and you should not configure it by hand.
+Keep `allow_cgnat_vip: true` for a CGNAT VIP. The VIP subnet route must point to
+the active VIP holder. The Tailscale operator does not change route
+advertisements, and ARP on the Ethernet interface does not advertise a route to
+the tailnet. Test route changes when the VIP moves between nodes.
 
-See [K3s network planes](./network-planes.md) for the full model. In short:
-
-| Plane | Purpose | Carried by |
-|---|---|---|
-| Node underlay | Node identity, Flannel VXLAN underlay | `node_ip`, `flannel_interface` |
-| Pod network | Pod-to-pod traffic | Flannel over the node underlay |
-| Service network | ClusterIPs, including in-cluster DNS | kube-proxy |
-| API VIP | Stable API endpoint for in-cluster clients, HA failover | kube-vip, **never on the tailnet** |
-| Tailscale | Remote kubectl, ingress, administration | Tailscale operator |
-
-The node underlay is the LAN by default. `cluster.network_substrate: tailscale`
-moves it to the tailnet for clusters whose nodes have no shared layer 2; see
-[K3s network planes](./network-planes.md#substrate-selection) for the trade-offs.
-This is independent of the operator, which exposes *services* and never carries
-pod-to-pod traffic in either mode.
-
-### Why the API VIP stays internal
-
-kube-vip assigns the VIP as a secondary address on a node's LAN interface. If
-that node's K3s configuration does not pin `node_ip` and `flannel_interface`,
-Flannel can select the VIP as the node's VXLAN endpoint — an address the other
-nodes cannot reach coherently. Cross-node pod traffic involving that node then
-fails while the remaining nodes stay healthy.
-
-Foundry guards against this at four layers, so a misconfiguration fails loudly
-rather than silently breaking the overlay:
-
-- Foundry does not deploy kube-vip at all for a single control plane, where the
-  VIP provides no failover. This removes the collision at its source: there is
-  no second address on the interface to select.
-- `Host.K3sNodeIP()` refuses to infer a node IP from a CGNAT (`100.64.0.0/10`)
-  address and requires an explicit `node_ip`.
-- `ResolveNodeNetwork` refuses an empty `node_ip`, refuses `node_ip == VIP`,
-  derives the Flannel interface from the node IP, and then enumerates that
-  interface's addresses and refuses to converge if the VIP is among them.
-  Pinning by interface *name* alone is not enough: K3s resolves the name to
-  whichever address it picks, so the VIP must be excluded by address.
-- `ValidateFlannelPublicIPs` reads each node's
-  `flannel.alpha.coreos.com/public-ip` after installation, rejects it if it
-  equals the VIP or differs from the configured node IP, and verifies another
-  node can reach it.
+The Tailscale path has code and interface-selection tests. It has not had a
+live tailnet test. See [VIP network conversion](vip-network-isolation.md) for
+conversion commands and limits.
 
 ## Host configuration
 
-Each cluster host carries three distinct addresses. They are not
-interchangeable.
+A cluster host may carry a `tailscale_address` next to its `address`:
 
 ```yaml
 hosts:
   - hostname: blue1
-    address: 192.168.1.185          # SSH/management address Foundry connects to
-    node_ip: 192.168.1.185          # LAN address K3s and Flannel use
-    flannel_interface: enp1s0       # interface that owns node_ip
+    address: 192.168.1.185          # address Foundry connects to; K3s node address
     tailscale_address: 100.81.89.62 # tailnet address for remote access
     roles: [cluster-control-plane]
 
-  - hostname: blue2
-    address: 192.168.1.97
-    node_ip: 192.168.1.97
-    flannel_interface: enp1s0
-    tailscale_address: 100.125.196.1
-    roles: [cluster-worker]
-
 cluster:
-  vip: 10.0.0.11                    # internal only; never advertised on Tailscale
+  vip: 10.0.0.11                    # API VIP on foundry-vip; must differ from node addresses
 ```
 
-`tailscale_address` is used for two things and nothing else:
+`tailscale_address` is used for two things:
 
 1. It is added to the API server's TLS SANs, so a remote client can present it.
 2. It becomes the server URL in the generated kubeconfig.
 
-It is never used as a node address, an advertise address, or a Flannel endpoint.
+It does not choose the K3s node address or the Flannel interface; the VIP
+conversion selects those on each node.
 
 ## Remote kubectl
 
@@ -99,22 +60,16 @@ kubeconfig at it:
 server: https://100.81.89.62:6443
 ```
 
-Without one, the kubeconfig falls back to the API VIP, which is only reachable
-from the cluster LAN. `foundry stack validate` warns when a control plane host
-has no `tailscale_address`.
+Without one, the kubeconfig uses the API VIP. `foundry stack validate` warns
+when a control plane host has no `tailscale_address`.
 
 ### Repairing an existing cluster
 
 Adding `tailscale_address` to `stack.yaml` does not by itself update a
-kubeconfig that was generated earlier. Converge it:
-
-```bash
-foundry component install k3s --all-nodes
-```
-
-This re-points the stored kubeconfig and exports it to `~/.foundry/kubeconfig`.
-It is idempotent — a kubeconfig already using the right endpoint is reported
-unchanged. Verify:
+kubeconfig that was generated earlier. `foundry component install k3s`
+reconciles the cluster (including the VIP conversion) and then re-points the
+stored kubeconfig and exports it to `~/.foundry/kubeconfig`. A kubeconfig
+already using the right endpoint is reported unchanged. Verify:
 
 ```bash
 grep server: ~/.foundry/kubeconfig
@@ -261,12 +216,13 @@ Check what the kubeconfig points at:
 grep server: ~/.foundry/kubeconfig
 ```
 
-A `192.168.x` or VIP address means the endpoint was never converged — set
-`tailscale_address` and run `foundry component install k3s --all-nodes`.
+A VIP address means remote clients depend on the VIP subnet route. Either fix
+the route to the active VIP holder, or set `tailscale_address` on the control
+plane and run `foundry component install k3s`.
 
 ### Cross-node pod traffic fails for one node
 
-Compare each node's Flannel endpoint against its configured LAN address:
+Compare each node's InternalIP against its Flannel public-IP annotation:
 
 ```bash
 kubectl get nodes -o custom-columns=\
@@ -274,10 +230,9 @@ NAME:.metadata.name,\
 FLANNEL:.metadata.annotations.flannel\\.alpha\\.coreos\\.com/public-ip
 ```
 
-Every value must be that node's `node_ip`. A node advertising the VIP or a
-`100.x` address has lost its network identity; add `node_ip` and
-`flannel_interface` to `stack.yaml` and run
-`foundry component install k3s --all-nodes`.
+A node advertising the VIP has Flannel on the VIP's interface. Run
+`foundry cluster network --dry-run`, then `foundry cluster network`; see
+[VIP network conversion](vip-network-isolation.md).
 
 ### An ingress shows no address
 
@@ -285,43 +240,9 @@ The operator has not provisioned its proxy. Check the operator's own logs and
 the proxy pods in the `tailscale` namespace, and confirm the OAuth client still
 has the required scopes and its ACL tags are authorized.
 
-### Worker nodes cannot join
-
-Node joins use the LAN, not Tailscale. Confirm `node_ip` is set for every host
-and that the nodes can reach each other on the LAN. A join failure against a
-`100.x` address means an address was configured in the wrong plane.
-
-## Migrating from a VIP-on-Tailscale setup
-
-Earlier guidance advertised the API VIP as a Tailscale subnet route and used
-`100.x` node addresses with `allow_cgnat_vip: true`. That puts cluster traffic
-on the overlay and can break Flannel. Foundry no longer generates that topology,
-and the guards described above now reject the node-addressing part of it.
-
-To migrate:
-
-1. Give every cluster host an explicit `node_ip` (its LAN address) and
-   `flannel_interface`.
-2. Move each host's `100.x` address from `address`/`node_ip` to
-   `tailscale_address`.
-3. Withdraw any VIP subnet route advertisement
-   (`tailscale up --advertise-routes=` without the VIP) and remove the
-   corresponding route approval in the Tailscale admin console.
-4. Run `foundry component install k3s --all-nodes`.
-5. Confirm every node's Flannel public IP equals its `node_ip`, then test
-   cross-node pod traffic and remote kubectl.
-
-`allow_cgnat_vip` remains a supported flag: it relaxes VIP *format* validation
-so a `100.64.0.0/10` address is accepted. It is only needed when the VIP itself
-is a CGNAT address, which the topology above avoids. A VIP on the LAN does not
-need it.
-
-Back up the K3s datastore before step 4. If a node loses connectivity, restore
-that node's previous configuration and revalidate before continuing to the next.
-
 ## References
 
-- [K3s network planes](./network-planes.md)
+- [VIP network conversion](vip-network-isolation.md)
 - [Tailscale Kubernetes operator](https://tailscale.com/kb/1236/kubernetes-operator)
 - [Tailscale subnet routers](https://tailscale.com/kb/1019/subnets)
 - [RFC 6598 — Shared Address Space (CGNAT)](https://www.rfc-editor.org/rfc/rfc6598)

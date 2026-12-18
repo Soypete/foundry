@@ -139,7 +139,9 @@ func (c *Component) Uninstall(ctx context.Context) error {
 
 // Dependencies returns the list of components that Contour depends on
 func (c *Component) Dependencies() []string {
-	return []string{"k3s", "gateway-api"} // Contour depends on Kubernetes and Gateway API CRDs
+	// cert-manager must exist before Contour creates the shared Gateway
+	// certificate and HTTPS listener.
+	return []string{"k3s", "gateway-api", "cert-manager"}
 }
 
 // Config type is generated from CSIL in types.gen.go
@@ -186,6 +188,7 @@ func DefaultConfig() *Config {
 		ServiceMonitorEnabled:    true,     // Enable ServiceMonitor for Prometheus (requires CRD)
 		CreateGateway:            true,     // Create GatewayClass and Gateway resources
 		CreateGatewayCertificate: true,     // Create TLS Certificate for HTTPS listener
+		EnvoyTimeouts:            DefaultEnvoyTimeouts(),
 		Values:                   make(map[string]interface{}),
 	}
 }
@@ -269,8 +272,26 @@ func ParseConfig(cfg component.ComponentConfig) (*Config, error) {
 		}
 	}
 
+	// Envoy timeouts merge over the Foundry defaults
+	if raw, ok := cfg.Get("envoy_timeouts"); ok && raw != nil {
+		if config.EnvoyTimeouts == nil {
+			config.EnvoyTimeouts = &ContourEnvoyTimeouts{}
+		}
+		if err := applyEnvoyTimeouts(config.EnvoyTimeouts, raw); err != nil {
+			return nil, err
+		}
+	}
+
 	if values, ok := cfg.GetMap("values"); ok {
 		config.Values = values
+	}
+	if raw, exists := cfg["values"]; exists {
+		if _, ok := raw.(map[string]interface{}); !ok {
+			return nil, fmt.Errorf("values must be a map")
+		}
+	}
+	if err := config.validateResources(); err != nil {
+		return nil, err
 	}
 
 	// Store cluster VIP in the override (used by buildHelmValues)

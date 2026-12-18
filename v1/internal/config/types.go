@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/catalystcommunity/foundry/v1/internal/host"
+	"github.com/catalystcommunity/foundry/v1/internal/kyverno"
 )
 
 // Host is a type alias referencing the host package's Host type.
@@ -84,13 +85,66 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	// Cross-validation: K8s VIP must be unique (not in any host list)
-	if c.Network != nil && c.Cluster.VIP != "" {
+	if err := validatePolicies(c.Policies); err != nil {
+		return fmt.Errorf("policies validation failed: %w", err)
+	}
+
+	// Cross-validation: K8s VIP must be unique (not in any host list).
+	// This depends only on c.Hosts, so it applies whether or not a network
+	// block is present - a VIP that collides with a host IP breaks kube-vip
+	// ARP advertisement regardless of how the network is configured.
+	if c.Cluster.VIP != "" {
 		if err := c.validateK8sVIPUniqueness(); err != nil {
 			return err
 		}
 	}
 
+	return nil
+}
+
+func validatePolicies(policies []PolicyConfig) error {
+	catalog, err := kyverno.LoadCatalog()
+	if err != nil {
+		return err
+	}
+	_, err = catalog.ResolveSelections(PolicySelections(policies))
+	return err
+}
+
+// PolicySelections converts persisted policy settings to reconciliation inputs.
+func PolicySelections(policies []PolicyConfig) []kyverno.Selection {
+	selections := make([]kyverno.Selection, 0, len(policies))
+	for _, policy := range policies {
+		selection := kyverno.Selection{
+			Name: policy.Name, State: kyverno.State(policy.State),
+		}
+		if policy.Manifest != nil {
+			selection.Manifest = *policy.Manifest
+		}
+		selections = append(selections, selection)
+	}
+	return selections
+}
+
+// ApplyPolicyDefaults fills omitted catalog entries and canonicalizes policy states.
+func ApplyPolicyDefaults(cfg *Config) error {
+	catalog, err := kyverno.LoadCatalog()
+	if err != nil {
+		return err
+	}
+	resolved, err := catalog.ResolveSelections(PolicySelections(cfg.Policies))
+	if err != nil {
+		return err
+	}
+	cfg.Policies = make([]PolicyConfig, 0, len(resolved))
+	for _, policy := range resolved {
+		entry := PolicyConfig{Name: policy.Name, State: string(policy.State)}
+		if policy.Manifest != "" {
+			manifest := policy.Manifest
+			entry.Manifest = &manifest
+		}
+		cfg.Policies = append(cfg.Policies, entry)
+	}
 	return nil
 }
 
@@ -143,17 +197,10 @@ func (m *ManagementConfig) Validate(hosts []*host.Host) error {
 
 // validateK8sVIPUniqueness ensures the K8s VIP is not used by any infrastructure host
 func (c *Config) validateK8sVIPUniqueness() error {
-	if c.Network == nil {
-		return nil
-	}
-
 	vip := c.Cluster.VIP
 
 	// Check against all host addresses
 	for _, h := range c.Hosts {
-		if h.NodeIP == vip {
-			return fmt.Errorf("k8s_vip %q conflicts with host %q node_ip - VIP must remain separate from the physical node address", vip, h.Hostname)
-		}
 		if h.Address == vip {
 			// Special error message for control plane conflicts (common mistake)
 			if h.HasRole(host.RoleClusterControlPlane) {
@@ -188,6 +235,13 @@ func (c *ComponentConfig) Validate() error {
 	}
 
 	return nil
+}
+
+// UpgradesAllowed reports whether Foundry can upgrade the component.
+// Older stack files do not contain allow_upgrades, so an omitted value must
+// keep the safe, backwards-compatible default of true.
+func (c ComponentConfig) UpgradesAllowed() bool {
+	return c.AllowUpgrades == nil || *c.AllowUpgrades
 }
 
 // Validate performs validation on ObsConfig

@@ -2,6 +2,8 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -9,9 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // mockSecretResolver implements SecretResolver for testing
@@ -335,6 +342,71 @@ func TestGetNodes(t *testing.T) {
 	}
 }
 
+func TestEnsureARM64NodeTaints(t *testing.T) {
+	armNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "arm-worker",
+			Labels: map[string]string{corev1.LabelArchStable: ARM64ArchitectureValue},
+		},
+		Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: "dedicated", Value: "build", Effect: corev1.TaintEffectNoSchedule}}},
+	}
+	armNodeWithWrongTaint := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "arm-control-plane",
+			Labels: map[string]string{corev1.LabelArchStable: ARM64ArchitectureValue},
+		},
+		Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: ARM64ArchitectureTaintKey, Value: "old", Effect: corev1.TaintEffectPreferNoSchedule}}},
+	}
+	amdNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "amd-worker",
+			Labels: map[string]string{corev1.LabelArchStable: "amd64"},
+		},
+	}
+
+	fakeClient := fake.NewSimpleClientset(armNode, armNodeWithWrongTaint, amdNode)
+	client := &Client{clientset: fakeClient}
+
+	updated, err := client.EnsureARM64NodeTaints(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 2, updated)
+
+	for _, nodeName := range []string{"arm-worker", "arm-control-plane"} {
+		node, err := fakeClient.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Contains(t, node.Spec.Taints, corev1.Taint{
+			Key: ARM64ArchitectureTaintKey, Value: ARM64ArchitectureValue, Effect: corev1.TaintEffectNoSchedule,
+		})
+	}
+	amd, err := fakeClient.CoreV1().Nodes().Get(context.Background(), "amd-worker", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, amd.Spec.Taints)
+
+	updated, err = client.EnsureARM64NodeTaints(context.Background())
+	require.NoError(t, err)
+	assert.Zero(t, updated)
+}
+
+func TestEnsureARM64NodeTaintsReturnsUpdateError(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "arm-worker",
+			Labels: map[string]string{corev1.LabelArchStable: ARM64ArchitectureValue},
+		},
+	}
+	fakeClient := fake.NewSimpleClientset(node)
+	fakeClient.PrependReactor("update", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("API unavailable")
+	})
+	client := &Client{clientset: fakeClient}
+
+	updated, err := client.EnsureARM64NodeTaints(context.Background())
+
+	assert.Zero(t, updated)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to update taints on node arm-worker")
+}
+
 func TestGetPods(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -478,6 +550,113 @@ metadata:
 			}
 		})
 	}
+}
+
+func TestApplyManifestUsesServerSideApply(t *testing.T) {
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dynamicClient.PrependReactor("patch", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patchAction, ok := action.(k8stesting.PatchAction)
+		require.True(t, ok)
+		assert.Equal(t, types.ApplyPatchType, patchAction.GetPatchType())
+
+		var object map[string]interface{}
+		require.NoError(t, json.Unmarshal(patchAction.GetPatch(), &object))
+		return true, &unstructured.Unstructured{Object: object}, nil
+	})
+	client := &Client{dynamicClient: dynamicClient}
+
+	err := client.ApplyManifest(context.Background(), `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: example
+  namespace: apps
+data:
+  value: reconciled
+`)
+
+	require.NoError(t, err)
+	actions := dynamicClient.Actions()
+	require.Len(t, actions, 1)
+	assert.Equal(t, "apps", actions[0].GetNamespace())
+}
+
+func TestMergePatchResource(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "longhorn.io", Version: "v1beta2", Resource: "nodes"}
+	longhornNode := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "longhorn.io/v1beta2",
+		"kind":       "Node",
+		"metadata": map[string]interface{}{
+			"name":      "worker-a",
+			"namespace": "longhorn-system",
+		},
+		"spec": map[string]interface{}{
+			"disks": map[string]interface{}{
+				"existing": map[string]interface{}{"path": "/var/lib/longhorn"},
+			},
+		},
+	}}
+	client := &Client{dynamicClient: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), longhornNode)}
+
+	err := client.MergePatchResource(
+		context.Background(),
+		gvr,
+		"longhorn-system",
+		"worker-a",
+		[]byte(`{"spec":{"disks":{"foundry-managed":{"path":"/data/longhorn"}}}}`),
+	)
+	require.NoError(t, err)
+
+	updated, err := client.dynamicClient.Resource(gvr).Namespace("longhorn-system").Get(context.Background(), "worker-a", metav1.GetOptions{})
+	require.NoError(t, err)
+	disks, found, err := unstructured.NestedMap(updated.Object, "spec", "disks")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Contains(t, disks, "existing")
+	assert.Contains(t, disks, "foundry-managed")
+}
+
+func TestMergePatchResource_ValidatesInput(t *testing.T) {
+	client := &Client{}
+	gvr := schema.GroupVersionResource{Resource: "nodes"}
+
+	err := client.MergePatchResource(context.Background(), gvr, "", "", []byte(`{}`))
+	assert.EqualError(t, err, "resource name is empty")
+	err = client.MergePatchResource(context.Background(), gvr, "", "worker", nil)
+	assert.EqualError(t, err, "resource patch is empty")
+}
+
+func TestDeleteResource(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
+	t.Run("deletes the exact namespaced resource", func(t *testing.T) {
+		dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		dynamicClient.PrependReactor("delete", "httproutes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			deleteAction, ok := action.(k8stesting.DeleteAction)
+			require.True(t, ok)
+			assert.Equal(t, "example", deleteAction.GetName())
+			return true, nil, nil
+		})
+		client := &Client{dynamicClient: dynamicClient}
+
+		err := client.DeleteResource(context.Background(), gvr, "apps", "example")
+
+		require.NoError(t, err)
+		require.Len(t, dynamicClient.Actions(), 1)
+		assert.Equal(t, "apps", dynamicClient.Actions()[0].GetNamespace())
+	})
+
+	t.Run("returns delete errors", func(t *testing.T) {
+		dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		dynamicClient.PrependReactor("delete", "httproutes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("API unavailable")
+		})
+		client := &Client{dynamicClient: dynamicClient}
+
+		err := client.DeleteResource(context.Background(), gvr, "apps", "example")
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to delete resource httproutes/example")
+	})
 }
 
 func TestNodeFromCoreV1(t *testing.T) {

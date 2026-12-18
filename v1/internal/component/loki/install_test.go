@@ -57,6 +57,24 @@ func TestInstall_WithPromtail(t *testing.T) {
 	assert.Equal(t, releaseName, helmClient.chartsInstalled[0].ReleaseName)
 	assert.Equal(t, "promtail", helmClient.chartsInstalled[1].ReleaseName)
 	assert.Equal(t, promtailChart, helmClient.chartsInstalled[1].Chart)
+	serviceMonitor := helmClient.chartsInstalled[1].Values["serviceMonitor"].(map[string]interface{})
+	assert.Equal(t, false, serviceMonitor["enabled"])
+}
+
+func TestInstall_WithServiceMonitorCRD(t *testing.T) {
+	helmClient := &mockHelmClient{}
+	k8sClient := &mockK8sClient{serviceMonitorCRDExists: true}
+	cfg := DefaultConfig()
+
+	err := Install(context.Background(), helmClient, k8sClient, cfg)
+	require.NoError(t, err)
+	require.Len(t, helmClient.chartsInstalled, 2)
+
+	lokiMonitoring := helmClient.chartsInstalled[0].Values["monitoring"].(map[string]interface{})
+	lokiServiceMonitor := lokiMonitoring["serviceMonitor"].(map[string]interface{})
+	assert.Equal(t, true, lokiServiceMonitor["enabled"])
+	promtailServiceMonitor := helmClient.chartsInstalled[1].Values["serviceMonitor"].(map[string]interface{})
+	assert.Equal(t, true, promtailServiceMonitor["enabled"])
 }
 
 func TestInstall_AlreadyInstalled(t *testing.T) {
@@ -290,8 +308,41 @@ func TestBuildHelmValues_WithIngress(t *testing.T) {
 
 	ingress, ok := gateway["ingress"].(map[string]interface{})
 	require.True(t, ok)
-	assert.Equal(t, true, ingress["enabled"])
-	assert.Equal(t, "contour", ingress["ingressClassName"])
+	assert.Equal(t, false, ingress["enabled"])
+
+	extraObjects, ok := values["extraObjects"].([]interface{})
+	require.True(t, ok)
+	require.Len(t, extraObjects, 1)
+	route := extraObjects[0].(map[string]interface{})
+	assert.Equal(t, "HTTPRoute", route["kind"])
+	spec := route["spec"].(map[string]interface{})
+	assert.Equal(t, []interface{}{"loki.example.com"}, spec["hostnames"])
+	parents := spec["parentRefs"].([]interface{})
+	require.Len(t, parents, 2)
+	assert.Equal(t, "http", parents[0].(map[string]interface{})["sectionName"])
+	assert.Equal(t, "https", parents[1].(map[string]interface{})["sectionName"])
+}
+
+func TestBuildHelmValues_WithIngressPreservesExtraObjects(t *testing.T) {
+	existing := map[string]interface{}{"apiVersion": "v1", "kind": "ConfigMap"}
+	cfg := &Config{
+		DeploymentMode: "SingleBinary",
+		StorageBackend: BackendFilesystem,
+		RetentionDays:  30,
+		IngressEnabled: true,
+		IngressHost:    "loki.example.com",
+		StorageSize:    "10Gi",
+		Values: map[string]interface{}{
+			"extraObjects": []interface{}{existing},
+		},
+	}
+
+	values := buildHelmValues(cfg)
+
+	extraObjects := values["extraObjects"].([]interface{})
+	require.Len(t, extraObjects, 2)
+	assert.Equal(t, existing, extraObjects[0])
+	assert.Equal(t, "HTTPRoute", extraObjects[1].(map[string]interface{})["kind"])
 }
 
 func TestBuildHelmValues_WithStorageClass(t *testing.T) {
@@ -467,7 +518,7 @@ func TestInstallPromtail_AlreadyInstalled(t *testing.T) {
 	k8sClient := &mockK8sClient{}
 
 	cfg := DefaultConfig()
-	err := installPromtail(context.Background(), helmClient, k8sClient, cfg)
+	err := installPromtail(context.Background(), helmClient, k8sClient, cfg, false)
 	require.NoError(t, err)
 
 	// Should not install again
@@ -487,7 +538,7 @@ func TestInstallPromtail_FailedReleaseCleanup(t *testing.T) {
 	k8sClient := &mockK8sClient{}
 
 	cfg := DefaultConfig()
-	err := installPromtail(context.Background(), helmClient, k8sClient, cfg)
+	err := installPromtail(context.Background(), helmClient, k8sClient, cfg, false)
 	require.NoError(t, err)
 
 	// Should have uninstalled failed release
