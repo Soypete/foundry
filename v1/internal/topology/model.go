@@ -74,7 +74,10 @@ func Build(cfg *config.Config) Model {
 			ID: "vip", Kind: "vip", Label: "Kubernetes VIP", Address: cfg.Cluster.VIP,
 			Health: vipHealth, HealthLabel: vipLabel,
 		})
-		model.Edges = append(model.Edges, Edge{From: "router", To: "vip", Kind: "virtual", Label: "Optional forwarded traffic"})
+		// Nothing can be forwarded from the LAN to a Tailscale Service.
+		if !cfg.Cluster.UsesTailscaleVIP() {
+			model.Edges = append(model.Edges, Edge{From: "router", To: "vip", Kind: "virtual", Label: "Optional forwarded traffic"})
+		}
 	}
 
 	hosts := append([]*host.Host(nil), cfg.Hosts...)

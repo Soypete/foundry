@@ -24,6 +24,7 @@ Config = {
     ? additional_registries: [* AdditionalRegistry] @go_name("AdditionalRegistries"),
 ? etcd_args: [* text] @go_name("EtcdArgs"),
     ? allow_cgnat_vip: bool @go_name("AllowCGNATVIP"),
+    ? vip_provider: text @go_name("VIPProvider"),
 }
 
 ; Additional registry configuration for user-defined registries

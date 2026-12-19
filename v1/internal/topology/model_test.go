@@ -46,3 +46,23 @@ func nodeIDs(nodes []Node) []string {
 	}
 	return ids
 }
+
+func TestBuildDoesNotForwardToTailscaleVIP(t *testing.T) {
+	provider := config.VIPProviderTailscale
+	cfg := &config.Config{Cluster: config.ClusterConfig{VIP: "100.64.0.50"}}
+	forwarded := func() bool {
+		for _, edge := range Build(cfg).Edges {
+			if edge.From == "router" && edge.To == "vip" {
+				return true
+			}
+		}
+		return false
+	}
+	if !forwarded() {
+		t.Fatal("expected a forwarding edge with kube-vip")
+	}
+	cfg.Cluster.VIPProvider = &provider
+	if forwarded() {
+		t.Fatal("unexpected forwarding edge with Tailscale")
+	}
+}

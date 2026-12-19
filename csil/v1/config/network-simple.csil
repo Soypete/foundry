@@ -49,7 +49,9 @@ ClusterConfig = {
     ? domain: text,
     primary_domain: text @go_name("PrimaryDomain"),
     vip: text @go_name("VIP"),
-    ? allow_cgnat_vip: bool @go_name("AllowCGNATVIP")
+    ? allow_cgnat_vip: bool @go_name("AllowCGNATVIP"),
+    ? vip_provider: text @go_name("VIPProvider"),
+    ? vip_service_name: text @go_name("VIPServiceName")
 }
 
 ; Map of component names to their configurations

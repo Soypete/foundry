@@ -324,7 +324,10 @@ func runZoneCreate(ctx context.Context, cmd *cli.Command) error {
 		if addr, err := cfg.GetPrimaryZotAddress(); err == nil {
 			zotIP = addr
 		}
-		k8sVIP := cfg.Cluster.VIP
+		k8sVIP := cfg.Cluster.IngressVIP()
+		if cfg.Cluster.UsesTailscaleVIP() {
+			fmt.Printf("  %s\n", config.TailscaleVIPNoIngress)
+		}
 
 		infraConfig := dns.InfrastructureRecordConfig{
 			Zone:      zoneNameForConfig,
@@ -332,6 +335,7 @@ func runZoneCreate(ctx context.Context, cmd *cli.Command) error {
 			DNSIP:     dnsIP,
 			ZotIP:     zotIP,
 			K8sVIP:    k8sVIP,
+			SkipK8s:   cfg.Cluster.UsesTailscaleVIP(),
 		}
 		if err := dns.InitializeInfrastructureDNS(client, infraConfig); err != nil {
 			fmt.Printf("  Warning: Failed to add infrastructure records: %v\n", err)
@@ -354,11 +358,14 @@ func runZoneCreate(ctx context.Context, cmd *cli.Command) error {
 		}
 
 		// Add wildcard record pointing to k8s VIP
-		if !noWildcard && cfg.Cluster.VIP != "" {
-			if err := dns.AddWildcardRecord(client, zoneNameForConfig, cfg.Cluster.VIP); err != nil {
+		if !noWildcard && cfg.Cluster.UsesTailscaleVIP() {
+			fmt.Printf("  %s\n", config.TailscaleVIPNoIngress)
+		}
+		if vip := cfg.Cluster.IngressVIP(); !noWildcard && vip != "" {
+			if err := dns.AddWildcardRecord(client, zoneNameForConfig, vip); err != nil {
 				fmt.Printf("  Warning: Failed to add wildcard record: %v\n", err)
 			} else {
-				fmt.Printf("✓ Wildcard record added (*.%s -> %s)\n", zoneNameForConfig, cfg.Cluster.VIP)
+				fmt.Printf("✓ Wildcard record added (*.%s -> %s)\n", zoneNameForConfig, vip)
 			}
 		}
 	}

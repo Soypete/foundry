@@ -289,6 +289,8 @@ type InfrastructureRecordConfig struct {
 	ZotIP string
 	// K8sVIP is the virtual IP for Kubernetes API
 	K8sVIP string
+	// SkipK8s omits the k8s record, for a VIP that serves only the Kubernetes API
+	SkipK8s bool
 	// IsPublic indicates if split-horizon is configured
 	IsPublic bool
 	// PublicCNAME is the DDNS hostname for external queries (required if IsPublic)
@@ -309,7 +311,7 @@ func (i *InfrastructureRecordConfig) Validate() error {
 	if i.ZotIP == "" {
 		return fmt.Errorf("zot_ip is required")
 	}
-	if i.K8sVIP == "" {
+	if i.K8sVIP == "" && !i.SkipK8s {
 		return fmt.Errorf("k8s_vip is required")
 	}
 
@@ -345,8 +347,10 @@ func InitializeInfrastructureDNS(client *Client, config InfrastructureRecordConf
 	}
 
 	// Add A record for K8s: k8s.<zone> -> K8s VIP
-	if err := AddARecord(client, config.Zone, "k8s", config.K8sVIP); err != nil {
-		return fmt.Errorf("failed to add k8s A record: %w", err)
+	if !config.SkipK8s {
+		if err := AddARecord(client, config.Zone, "k8s", config.K8sVIP); err != nil {
+			return fmt.Errorf("failed to add k8s A record: %w", err)
+		}
 	}
 
 	// If public zone with split-horizon, add CNAME records for external access

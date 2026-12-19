@@ -28,6 +28,10 @@ func networkCommand() *cli.Command {
 }
 
 func reconcileClusterNetwork(ctx context.Context, cfg *config.Config, dryRun bool) error {
+	if cfg.Cluster.UsesTailscaleVIP() {
+		fmt.Println("The Tailscale VIP is not on a node interface; there is no VIP interface to isolate")
+		return nil
+	}
 	allowCGNAT := cfg.Cluster.AllowCGNATVIP != nil && *cfg.Cluster.AllowCGNATVIP
 	if err := k3s.ValidateVIP(cfg.Cluster.VIP, allowCGNAT); err != nil {
 		return err

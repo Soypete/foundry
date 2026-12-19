@@ -240,6 +240,10 @@ func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, sta
 	// not belong in the component block because the cluster owns them.
 	applyClusterRuntimeValues(stackConfig, name, cfg)
 	applyConfiguredComponentValues(stackConfig, name, cfg)
+	if name == "contour" && stackConfig.Cluster.UsesTailscaleVIP() {
+		fmt.Printf("  %s\n", config.TailscaleVIPNoIngress)
+		contour.DefaultToClusterIP(cfg)
+	}
 
 	// Tailscale is wired by hand rather than through the Component interface:
 	// it needs OpenBAO for its OAuth credentials in addition to Helm and
@@ -427,8 +431,8 @@ func applyClusterRuntimeValues(stackConfig *config.Config, name string, runtimeC
 	if stackConfig == nil {
 		return
 	}
-	if stackConfig.Cluster.VIP != "" {
-		runtimeConfig["cluster_vip"] = stackConfig.Cluster.VIP
+	if vip := stackConfig.Cluster.IngressVIP(); vip != "" {
+		runtimeConfig["cluster_vip"] = vip
 	}
 	if name == "contour" && stackConfig.Cluster.PrimaryDomain != "" {
 		runtimeConfig["gateway_domain"] = stackConfig.Cluster.PrimaryDomain
@@ -649,7 +653,11 @@ func installSSHComponent(ctx context.Context, cmd *cli.Command, name string, sta
 		if cmd.Bool("all-nodes") {
 			fmt.Println("Note: --all-nodes is no longer needed; k3s reconciliation always covers every cluster node")
 		}
-		if err := installK3sComponent(ctx, stackConfig, clustercommands.ReconcileCluster, dryRun); err != nil {
+		configPath, err := config.FindConfig(cmd.String("config"))
+		if err != nil {
+			return fmt.Errorf("failed to find config: %w", err)
+		}
+		if err := installK3sComponent(ctx, stackConfig, configPath, clustercommands.ReconcileCluster, dryRun); err != nil {
 			return err
 		}
 		if dryRun {
@@ -796,7 +804,7 @@ type clusterReconciler func(ctx context.Context, cfg *config.Config, options clu
 // 'foundry stack install': VIP interface isolation (foundry-vip), K3s
 // configuration with VIP-safe restarts, and kube-vip, on every cluster node.
 // It then re-points the stored kubeconfig at the client endpoint.
-func installK3sComponent(ctx context.Context, stackConfig *config.Config, reconcile clusterReconciler, dryRun bool) error {
+func installK3sComponent(ctx context.Context, stackConfig *config.Config, configPath string, reconcile clusterReconciler, dryRun bool) error {
 	if len(stackConfig.GetClusterHosts()) == 0 {
 		return fmt.Errorf("no cluster hosts configured")
 	}
@@ -809,8 +817,12 @@ func installK3sComponent(ctx context.Context, stackConfig *config.Config, reconc
 		for _, h := range stackConfig.GetClusterHosts() {
 			fmt.Printf("  - %s (%s)\n", h.Hostname, h.Address)
 		}
-		fmt.Println("Run 'foundry cluster network --dry-run' to preview the VIP interface isolation plan.")
-	} else if err := reconcile(ctx, stackConfig, clustercommands.ReconcileOptions{}); err != nil {
+		if stackConfig.Cluster.UsesTailscaleVIP() {
+			fmt.Println("Run 'foundry cluster api-vip --dry-run' to preview the Tailscale Service changes.")
+		} else {
+			fmt.Println("Run 'foundry cluster network --dry-run' to preview the VIP interface isolation plan.")
+		}
+	} else if err := reconcile(ctx, stackConfig, clustercommands.ReconcileOptions{ConfigPath: configPath}); err != nil {
 		return fmt.Errorf("failed to reconcile the K3s cluster: %w", err)
 	}
 
@@ -1162,6 +1174,10 @@ func handleDNSRegistration(ctx context.Context, componentName string, stackConfi
 		}
 	case "k3s", "kubernetes":
 		// K3s is being installed - self-register VIP if DNS exists
+		if stackConfig.Cluster.UsesTailscaleVIP() {
+			fmt.Printf("\n%s\n", config.TailscaleVIPNoIngress)
+			return nil
+		}
 		if stackConfig.SetupState.DNSInstalled {
 			return registerComponentDNS(ctx, "k8s", stackConfig)
 		}
@@ -1215,11 +1231,13 @@ func registerExistingComponents(ctx context.Context, stackConfig *config.Config)
 		}
 	}
 
-	if stackConfig.SetupState.K8sInstalled && stackConfig.Cluster.VIP != "" {
-		if err := registerServiceRecord(dnsClient, dnsZone, "k8s", stackConfig.Cluster.VIP); err != nil {
+	if vip := stackConfig.Cluster.IngressVIP(); stackConfig.SetupState.K8sInstalled && vip != "" {
+		if err := registerServiceRecord(dnsClient, dnsZone, "k8s", vip); err != nil {
 			return fmt.Errorf("failed to register k8s DNS record: %w", err)
 		}
 		registered++
+	} else if stackConfig.Cluster.UsesTailscaleVIP() {
+		fmt.Printf("  %s\n", config.TailscaleVIPNoIngress)
 	}
 
 	if registered > 0 {
