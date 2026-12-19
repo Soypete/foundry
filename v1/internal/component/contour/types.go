@@ -155,6 +155,15 @@ var (
 	gatewayDomainOverride string
 )
 
+// DefaultToClusterIP keeps Envoy inside the cluster unless cfg chooses a
+// Service type. It is for clusters without a VIP or load balancer for ingress,
+// where a LoadBalancer Service would stay pending and fail the Helm install.
+func DefaultToClusterIP(cfg component.ComponentConfig) {
+	if cfg["envoy_service_type"] == nil {
+		cfg["envoy_service_type"] = "ClusterIP"
+	}
+}
+
 // SetClusterVIP sets the cluster VIP for the next installation
 func SetClusterVIP(vip string) {
 	clusterVIPOverride = vip
@@ -215,6 +224,15 @@ func ParseConfig(cfg component.ComponentConfig) (*Config, error) {
 
 	if useKubeVIP, ok := cfg.GetBool("use_kubevip"); ok {
 		config.UseKubeVIP = useKubeVIP
+	}
+
+	if raw := cfg["envoy_service_type"]; raw != nil {
+		switch serviceType, _ := raw.(string); serviceType {
+		case "ClusterIP", "NodePort", "LoadBalancer":
+			config.EnvoyServiceType = &serviceType
+		default:
+			return nil, fmt.Errorf("envoy_service_type %v is invalid; use ClusterIP, NodePort or LoadBalancer", raw)
+		}
 	}
 
 	if defaultClass, ok := cfg.GetBool("default_ingress_class"); ok {

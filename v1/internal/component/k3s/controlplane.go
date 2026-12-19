@@ -57,7 +57,7 @@ func reconcileJoinedControlPlane(ctx context.Context, executor SSHExecutor, exis
 	}
 
 	if isInstalled {
-		if err := reconcileVIPNetwork(ctx, executor, cfg, DefaultRetryConfig()); err != nil {
+		if err := reconcileServerNetwork(ctx, executor, cfg); err != nil {
 			return fmt.Errorf("reconcile control-plane network: %w", err)
 		}
 		// K3s is already installed - apply updates idempotently
@@ -73,10 +73,14 @@ func reconcileJoinedControlPlane(ctx context.Context, executor SSHExecutor, exis
 			}
 			for step, upgradeCommand := range upgradeCommands {
 				fmt.Printf("   Applying K3s server upgrade step %d/%d...\n", step+1, len(upgradeCommands))
-				if err := withVIPSafeRestart(ctx, executor, cfg, upgradeCommand); err != nil {
+				if err := restartServer(ctx, executor, cfg, upgradeCommand); err != nil {
 					return fmt.Errorf("K3s upgrade failed at step %d: %w", step+1, err)
 				}
 			}
+		}
+
+		if err := ensureVIPInCertificate(ctx, executor, cfg); err != nil {
+			return fmt.Errorf("update the API server certificate: %w", err)
 		}
 
 		// Track if we need to restart K3s
@@ -119,7 +123,7 @@ func reconcileJoinedControlPlane(ctx context.Context, executor SSHExecutor, exis
 		// Restart K3s if any config changed
 		if needsRestart {
 			fmt.Println("   Restarting k3s to apply config changes...")
-			if err := withVIPSafeRestart(ctx, executor, cfg, "sudo systemctl restart k3s"); err != nil {
+			if err := restartServer(ctx, executor, cfg, "sudo systemctl restart k3s"); err != nil {
 				return fmt.Errorf("failed to restart k3s: %w", err)
 			}
 		} else {
