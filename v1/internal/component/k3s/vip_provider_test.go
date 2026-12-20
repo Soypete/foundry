@@ -31,6 +31,10 @@ func (n *serverNode) Exec(command string) (*ssh.ExecResult, error) {
 		return &ssh.ExecResult{Stdout: "active"}, nil
 	case command == "k3s --version":
 		return &ssh.ExecResult{Stdout: "k3s version v1.33.1+k3s1"}, nil
+	case command == "sudo cat "+serverTokenPath:
+		return &ssh.ExecResult{Stdout: "K10abc::server:cluster\n"}, nil
+	case command == "sudo cat "+serverAgentTokenPath:
+		return &ssh.ExecResult{Stdout: "K10abc::node:agent\n"}, nil
 	case command == "hostname":
 		return &ssh.ExecResult{Stdout: "cp2"}, nil
 	case strings.Contains(command, "jsonpath"):
@@ -123,6 +127,44 @@ func TestTailscaleVIPAddsMissingCertificateName(t *testing.T) {
 
 	node.overrides["grep -qwF"] = &ssh.ExecResult{ExitCode: 2}
 	require.ErrorContains(t, InstallControlPlane(context.Background(), node, cfg), "cannot read")
+}
+
+func TestTailscaleVIPRefusesToReplaceRunningTokens(t *testing.T) {
+	for name, test := range map[string]struct {
+		path   string
+		result *ssh.ExecResult
+		want   string
+	}{
+		"cluster token differs": {serverTokenPath, &ssh.ExecResult{Stdout: "K10abc::server:running-secret"}, "cluster token in OpenBAO differs"},
+		"agent token differs":   {serverAgentTokenPath, &ssh.ExecResult{Stdout: "K10abc::node:running-secret"}, "agent token in OpenBAO differs"},
+		"token is empty":        {serverTokenPath, &ssh.ExecResult{}, "cluster token in OpenBAO differs"},
+		"token is unreadable":   {serverAgentTokenPath, &ssh.ExecResult{ExitCode: 1}, "cannot read the running K3s agent token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			node := &serverNode{installed: true, overrides: map[string]*ssh.ExecResult{
+				"grep -qwF": {ExitCode: 1}, "sudo cat " + test.path: test.result,
+			}}
+			cfg := tailscaleConfig()
+			cfg.RegistryConfig = "mirrors: {}"
+			err := InstallControlPlane(context.Background(), node, cfg)
+			require.ErrorContains(t, err, test.want)
+			assert.NotContains(t, err.Error(), "running-secret")
+			assert.Empty(t, node.ran("get.k3s.io"))
+			assert.Empty(t, node.ran("systemctl restart"))
+		})
+	}
+}
+
+func TestTokenPassword(t *testing.T) {
+	for token, want := range map[string]string{
+		"plain":                  "plain",
+		" plain\n":               "plain",
+		"K10abc::server:secret":  "secret",
+		"K10abc::server:se:cret": "se:cret",
+		"K10notafulltoken":       "K10notafulltoken",
+	} {
+		assert.Equal(t, want, tokenPassword(token))
+	}
 }
 
 func TestTailscaleVIPRefusesRunningKubeVIP(t *testing.T) {

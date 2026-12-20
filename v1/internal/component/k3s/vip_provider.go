@@ -2,12 +2,18 @@ package k3s
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
+	"strings"
 
 	"github.com/catalystcommunity/foundry/v1/internal/config"
 )
 
-const serverUnitPath = "/etc/systemd/system/k3s.service"
+const (
+	serverUnitPath       = "/etc/systemd/system/k3s.service"
+	serverTokenPath      = "/var/lib/rancher/k3s/server/token"
+	serverAgentTokenPath = "/var/lib/rancher/k3s/server/agent-token"
+)
 
 // usesTailscaleVIP reports whether a Tailscale Service provides the VIP. The
 // VIP is then never on a node interface, so K3s needs no kube-vip, no VIP
@@ -90,6 +96,9 @@ func ensureVIPInCertificate(ctx context.Context, executor SSHExecutor, cfg *Conf
 	default:
 		return fmt.Errorf("cannot read %s to check the K3s certificate names (exit %d)", serverUnitPath, result.ExitCode)
 	}
+	if err := requireRunningTokens(executor, cfg); err != nil {
+		return err
+	}
 	installed, err := GetInstalledVersion(executor)
 	if err != nil {
 		return err
@@ -98,4 +107,42 @@ func ensureVIPInCertificate(ctx context.Context, executor SSHExecutor, cfg *Conf
 	sameVersion := *cfg
 	sameVersion.Version = installed
 	return restartServer(ctx, executor, cfg, GenerateK3sInstallCommand(&sameVersion))
+}
+
+// requireRunningTokens stops a reinstall that would replace the tokens of an
+// installed server. K3s encrypts its bootstrap data with the cluster token, so
+// a server restarted with another one does not come back. No token is ever part
+// of an error.
+func requireRunningTokens(executor SSHExecutor, cfg *Config) error {
+	for _, token := range []struct{ name, path, configured string }{
+		{"cluster", serverTokenPath, cfg.ClusterToken},
+		{"agent", serverAgentTokenPath, cfg.AgentToken},
+	} {
+		result, err := executor.Exec("sudo cat " + token.path)
+		if err != nil {
+			return fmt.Errorf("read the running K3s %s token: %w", token.name, err)
+		}
+		if result.ExitCode != 0 {
+			return fmt.Errorf("cannot read the running K3s %s token from %s (exit %d)", token.name, token.path, result.ExitCode)
+		}
+		if subtle.ConstantTimeCompare([]byte(tokenPassword(result.Stdout)), []byte(tokenPassword(token.configured))) != 1 {
+			return fmt.Errorf("the K3s %s token in OpenBAO differs from the one this server runs with, and reinstalling with it would stop K3s from starting; store the value from %s in OpenBAO first. K3s was not changed", token.name, token.path)
+		}
+	}
+	return nil
+}
+
+// tokenPassword returns the secret part of a K3s token, which K3s stores as
+// K10<CA hash>::<user>:<password>.
+func tokenPassword(token string) string {
+	token = strings.TrimSpace(token)
+	if !strings.HasPrefix(token, "K10") {
+		return token
+	}
+	if _, credentials, found := strings.Cut(token, "::"); found {
+		if _, password, found := strings.Cut(credentials, ":"); found {
+			return password
+		}
+	}
+	return token
 }
