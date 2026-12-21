@@ -6,13 +6,13 @@ Foundry installs and upgrades as the `tailscale` component.
 
 ## Separate the VIP from the node address
 
-Foundry creates `foundry-vip`, a Linux macvlan interface, on each control plane.
+With the default kube-vip provider, Foundry creates `foundry-vip`, a Linux macvlan interface, on each control plane.
 Kube-vip puts its API and service addresses on that interface. Foundry sets the
 K3s node address and Flannel interface separately, in a managed K3s config file
 (`/etc/rancher/k3s/config.yaml.d/90-foundry-network.yaml`). The startup helper
 creates `foundry-vip` before each K3s start, including automatic service
-restarts. Every cluster needs `cluster.vip`, including a single control plane,
-and the VIP must differ from every node address.
+restarts. Every cluster needs `cluster.vip`, including a single control plane
+(see [below](#let-tailscale-provide-the-api-vip) for letting Tailscale allocate it), and the VIP must differ from every node address.
 
 For a node with a Tailscale InternalIP, Foundry keeps that address and uses
 `tailscale0` for Flannel. The macvlan parent must be an Ethernet interface with
@@ -27,6 +27,62 @@ the tailnet. Test route changes when the VIP moves between nodes.
 The Tailscale path has code and interface-selection tests. It has not had a
 live tailnet test. See [VIP network conversion](vip-network-isolation.md) for
 conversion commands and limits.
+
+## Let Tailscale provide the API VIP
+
+By default kube-vip announces `cluster.vip` on the LAN, as described above. With
+`vip_provider: tailscale`, the API sits behind a
+[Tailscale Service](https://tailscale.com/docs/features/tailscale-services)
+instead. Tailscale allocates the address and a MagicDNS name, neither tied to a
+machine, and every control plane offers TCP 6443 behind them.
+
+```yaml
+cluster:
+  # vip is left out: setup creates the Service and records its address here
+  vip_provider: tailscale
+  # vip_service_name: k8s-api   # default
+```
+
+This has not been tested on a live tailnet yet.
+
+Requirements:
+
+- Tailscale 1.86 or later runs on every control plane, as a **tagged** device.
+  Workers must be connected to the tailnet too, since they join through the VIP.
+- The OAuth client in OpenBAO (`foundry-core/tailscale`) has write access to the
+  `services` and `devices:core` scopes, besides those the operator needs.
+- The tailnet policy lets clients and cluster nodes reach the Service, for
+  example a grant with `"dst": ["svc:k8s-api"], "ip": ["tcp:6443"]`.
+- Linux clients older than Tailscale 1.94 need
+  `sudo tailscale set --accept-routes`. Foundry never changes that setting.
+
+`foundry cluster init`, `foundry stack install` and
+`foundry component install k3s` create the Service before K3s starts, add its
+address and name to the API certificate, then offer it from each control plane
+once that server is up and approve exactly that device. `foundry cluster node add`
+does the same for a new node, and `node remove` stops a node from offering it. On
+a server that was installed without the VIP in its certificate, reconciling
+reinstalls the same K3s version, which restarts it.
+
+Foundry refuses to continue, rather than change anything, when `cluster.vip`
+holds a different address, when a Service of that name has other ports, when a
+node already serves something else under that name, or when kube-vip still runs
+in the cluster. Converting a kube-vip cluster is not supported.
+
+To publish an API that is already running, without touching K3s or `stack.yaml`:
+
+```bash
+foundry cluster api-vip --dry-run
+foundry cluster api-vip
+```
+
+**The VIP serves only the Kubernetes API.** It cannot carry ingress traffic, so
+Foundry skips everything that would send other traffic to it: there is no
+wildcard or `k8s` DNS record, and Contour's Envoy Service becomes `ClusterIP`
+(set `components.contour.envoy_service_type` to override; it has no effect when
+kube-vip supplies the VIP). Without kube-vip,
+`LoadBalancer` Services stay pending unless you add another load balancer.
+[Expose services](#exposing-a-service) through the Tailscale operator instead.
 
 ## Host configuration
 

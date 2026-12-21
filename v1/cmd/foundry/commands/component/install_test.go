@@ -14,6 +14,7 @@ import (
 	"github.com/catalystcommunity/foundry/v1/internal/component"
 	"github.com/catalystcommunity/foundry/v1/internal/config"
 	"github.com/catalystcommunity/foundry/v1/internal/host"
+	"github.com/catalystcommunity/foundry/v1/internal/setup"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
@@ -510,19 +511,19 @@ func TestInstallK3sComponent_DelegatesToClusterReconcile(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	r := &recordingReconciler{}
 	// The kubeconfig endpoint step has no OpenBAO here; it only warns.
-	require.NoError(t, installK3sComponent(context.Background(), k3sTestConfig(), r.reconcile, false))
+	require.NoError(t, installK3sComponent(context.Background(), k3sTestConfig(), "stack.yaml", r.reconcile, false))
 	assert.Equal(t, 1, r.calls)
 }
 
 func TestInstallK3sComponent_DryRunDoesNotReconcile(t *testing.T) {
 	r := &recordingReconciler{}
-	require.NoError(t, installK3sComponent(context.Background(), k3sTestConfig(), r.reconcile, true))
+	require.NoError(t, installK3sComponent(context.Background(), k3sTestConfig(), "stack.yaml", r.reconcile, true))
 	assert.Equal(t, 0, r.calls)
 }
 
 func TestInstallK3sComponent_ReconcileErrorIsReturned(t *testing.T) {
 	r := &recordingReconciler{err: fmt.Errorf("network preflight failed")}
-	err := installK3sComponent(context.Background(), k3sTestConfig(), r.reconcile, false)
+	err := installK3sComponent(context.Background(), k3sTestConfig(), "stack.yaml", r.reconcile, false)
 	require.ErrorContains(t, err, "network preflight failed")
 }
 
@@ -530,7 +531,7 @@ func TestInstallK3sComponent_NoClusterHosts(t *testing.T) {
 	r := &recordingReconciler{}
 	cfg := k3sTestConfig()
 	cfg.Hosts = nil
-	require.ErrorContains(t, installK3sComponent(context.Background(), cfg, r.reconcile, false), "no cluster hosts")
+	require.ErrorContains(t, installK3sComponent(context.Background(), cfg, "stack.yaml", r.reconcile, false), "no cluster hosts")
 	assert.Equal(t, 0, r.calls)
 }
 
@@ -538,6 +539,32 @@ func TestInstallK3sComponent_NoControlPlane(t *testing.T) {
 	r := &recordingReconciler{}
 	cfg := k3sTestConfig()
 	cfg.Hosts = cfg.Hosts[1:]
-	require.ErrorContains(t, installK3sComponent(context.Background(), cfg, r.reconcile, false), "no control plane")
+	require.ErrorContains(t, installK3sComponent(context.Background(), cfg, "stack.yaml", r.reconcile, false), "no control plane")
 	assert.Equal(t, 0, r.calls)
+}
+
+func TestTailscaleVIPIsNotPassedAsClusterVIP(t *testing.T) {
+	cfg := k3sTestConfig()
+	provider := config.VIPProviderTailscale
+	cfg.Cluster.VIPProvider, cfg.Cluster.VIP = &provider, "100.64.0.50"
+	runtimeConfig := component.ComponentConfig{}
+	applyClusterRuntimeValues(cfg, "contour", runtimeConfig)
+	assert.NotContains(t, runtimeConfig, "cluster_vip")
+	assert.Equal(t, "example.com", runtimeConfig["gateway_domain"])
+
+	// No DNS record is attempted: there is no DNS host, so one would fail.
+	cfg.Network = &config.NetworkConfig{}
+	cfg.SetupState = &setup.SetupState{DNSInstalled: true}
+	require.NoError(t, handleDNSRegistration(context.Background(), "k3s", cfg))
+}
+
+func TestInstallK3sComponent_PassesConfigPath(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var got string
+	reconcile := func(_ context.Context, _ *config.Config, options clustercommands.ReconcileOptions) error {
+		got = options.ConfigPath
+		return nil
+	}
+	require.NoError(t, installK3sComponent(context.Background(), k3sTestConfig(), "stack.yaml", reconcile, false))
+	assert.Equal(t, "stack.yaml", got)
 }

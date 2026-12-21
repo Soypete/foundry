@@ -17,6 +17,7 @@ type Config struct {
 	CreateGatewayCertificate bool                  `json:"create_gateway_certificate" yaml:"create_gateway_certificate"`
 	Listeners                []ContourListener     `json:"listeners,omitempty" yaml:"listeners,omitempty"`
 	EnvoyTimeouts            *ContourEnvoyTimeouts `json:"envoy_timeouts,omitempty" yaml:"envoy_timeouts,omitempty"`
+	EnvoyServiceType         *string               `json:"envoy_service_type,omitempty" yaml:"envoy_service_type,omitempty"`
 	Values                   map[string]any        `json:"values" yaml:",inline"`
 }
 

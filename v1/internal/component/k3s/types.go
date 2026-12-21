@@ -205,10 +205,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("VIP is required")
 	}
 
-	// Dereference AllowCGNATVIP pointer (defaults to false if nil)
-	allowCGNAT := c.AllowCGNATVIP != nil && *c.AllowCGNATVIP
-	if err := ValidateVIP(c.VIP, allowCGNAT); err != nil {
-		return fmt.Errorf("VIP validation failed: %w", err)
+	if err := c.validateVIP(); err != nil {
+		return err
 	}
 
 	// If joining an existing cluster, server URL is required

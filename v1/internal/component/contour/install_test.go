@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/catalystcommunity/foundry/v1/internal/component"
 	"github.com/catalystcommunity/foundry/v1/internal/helm"
 	"github.com/catalystcommunity/foundry/v1/internal/k8s"
 	"github.com/stretchr/testify/assert"
@@ -725,5 +726,29 @@ func TestUpgradePreparationErrors(t *testing.T) {
 			assert.Empty(t, hc.chartsUpgraded)
 			assert.Zero(t, hc.uninstalls)
 		})
+	}
+}
+
+func TestBuildHelmValues_EnvoyServiceType(t *testing.T) {
+	t.Cleanup(func() { SetClusterVIP("") })
+	serviceType := func(cfg component.ComponentConfig) any {
+		SetClusterVIP("")
+		parsed, err := ParseConfig(cfg)
+		require.NoError(t, err)
+		return buildHelmValues(parsed)["envoy"].(map[string]interface{})["service"].(map[string]interface{})["type"]
+	}
+	assert.Equal(t, "LoadBalancer", serviceType(component.ComponentConfig{}))
+	internal := component.ComponentConfig{}
+	DefaultToClusterIP(internal)
+	assert.Equal(t, "ClusterIP", serviceType(internal))
+	chosen := component.ComponentConfig{"envoy_service_type": "LoadBalancer"}
+	DefaultToClusterIP(chosen)
+	assert.Equal(t, "LoadBalancer", serviceType(chosen))
+	unset := component.ComponentConfig{"envoy_service_type": nil}
+	DefaultToClusterIP(unset)
+	assert.Equal(t, "ClusterIP", serviceType(unset))
+	for _, invalid := range []any{"loadbalancer", "", 3} {
+		_, err := ParseConfig(component.ComponentConfig{"envoy_service_type": invalid})
+		assert.ErrorContains(t, err, "envoy_service_type")
 	}
 }

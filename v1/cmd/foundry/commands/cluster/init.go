@@ -119,7 +119,7 @@ func runClusterInit(ctx context.Context, cmd *cli.Command) error {
 
 	// Initialize the cluster
 	fmt.Println("Initializing Kubernetes cluster...")
-	if err := InitializeCluster(ctx, cfg); err != nil {
+	if err := ReconcileCluster(ctx, cfg, ReconcileOptions{ConfigPath: configPath}); err != nil {
 		return fmt.Errorf("cluster initialization failed: %w", err)
 	}
 
@@ -141,7 +141,7 @@ func printClusterPlan(cfg *config.Config) error {
 	fmt.Println("\nCluster initialization plan:")
 	fmt.Printf("  Cluster name: %s\n", cfg.Cluster.Name)
 	fmt.Printf("  Domain: %s\n", cfg.Cluster.PrimaryDomain)
-	fmt.Printf("  VIP: %s\n", cfg.Cluster.VIP)
+	fmt.Printf("  VIP: %s\n", cfg.Cluster.DescribeVIP())
 	fmt.Println("\nHosts:")
 
 	// Get cluster hosts and determine node roles
@@ -162,7 +162,11 @@ func printClusterPlan(cfg *config.Config) error {
 	fmt.Println("  3. Determine node roles")
 	fmt.Println("  4. Find first control plane node")
 	fmt.Println("  5. Install control plane on first node(s)")
-	fmt.Println("  6. Set up kube-vip for VIP")
+	if cfg.Cluster.UsesTailscaleVIP() {
+		fmt.Println("  6. Offer the Tailscale Service from each control plane once its API is up")
+	} else {
+		fmt.Println("  6. Set up kube-vip for VIP")
+	}
 	fmt.Println("  7. Join additional control plane nodes (if any)")
 	fmt.Println("  8. Join worker nodes (if any)")
 	fmt.Println("  9. Retrieve and store kubeconfig in OpenBAO")
@@ -222,6 +226,9 @@ func connectToHost(hostname string) (*ssh.Connection, error) {
 // ReconcileOptions controls cluster reconciliation behavior.
 type ReconcileOptions struct {
 	Upgrade bool
+	// ConfigPath is the stack file in which a VIP that Tailscale allocates is
+	// recorded. Required with the Tailscale VIP provider.
+	ConfigPath string
 }
 
 // InitializeCluster initializes a Kubernetes cluster with the given configuration.
@@ -301,6 +308,25 @@ func ReconcileCluster(ctx context.Context, cfg *config.Config, options Reconcile
 	}
 	defer conn.Close()
 
+	// A VIP that Tailscale allocates must be known before K3s starts, because
+	// it goes into the API certificate.
+	var tailnetVIP *tailscaleVIP
+	if cfg.Cluster.UsesTailscaleVIP() {
+		var controlPlanes []*host.Host
+		for i, role := range nodeRoles {
+			if role.IsControlPlane {
+				controlPlanes = append(controlPlanes, clusterHosts[i])
+			}
+		}
+		tailnetVIP, err = newTailscaleVIP(ctx, cfg, openbaoClient, false)
+		if err != nil {
+			return err
+		}
+		if err := tailnetVIP.prepare(ctx, cfg, options.ConfigPath, controlPlanes); err != nil {
+			return fmt.Errorf("prepare the Tailscale VIP: %w", err)
+		}
+	}
+
 	// Build K3s config for control plane
 	k3sConfig := &k3s.Config{
 		ClusterInit:  true,
@@ -314,7 +340,9 @@ func ReconcileCluster(ctx context.Context, cfg *config.Config, options Reconcile
 		},
 		DisableComponents: []string{"traefik", "servicelb"},
 		AllowCGNATVIP:     cfg.Cluster.AllowCGNATVIP,
+		VIPProvider:       cfg.Cluster.VIPProvider,
 	}
+	k3sConfig.TLSSANs = append(k3sConfig.TLSSANs, tailnetVIP.certificateNames()...)
 	// Remote clients may reach the API over a control plane's Tailscale
 	// address (see apiClientAddress), so the certificate must cover it.
 	k3sConfig.TLSSANs = append(k3sConfig.TLSSANs, tailscaleSANs(cfg.GetClusterControlPlaneHosts())...)
@@ -424,6 +452,12 @@ func ReconcileCluster(ctx context.Context, cfg *config.Config, options Reconcile
 	fmt.Println("Waiting for cluster to stabilize...")
 	time.Sleep(10 * time.Second)
 
+	if tailnetVIP != nil {
+		if err := tailnetVIP.publish(ctx, firstHost.Hostname, conn); err != nil {
+			return fmt.Errorf("publish the API on the Tailscale VIP: %w", err)
+		}
+	}
+
 	// Step 7: Join additional control plane nodes
 	serverURL := fmt.Sprintf("https://%s:6443", cfg.Cluster.VIP)
 	for i := firstCPIndex + 1; i < len(clusterHosts); i++ {
@@ -454,6 +488,7 @@ func ReconcileCluster(ctx context.Context, cfg *config.Config, options Reconcile
 			RegistryConfig:    k3sConfig.RegistryConfig,
 			EtcdArgs:          k3sConfig.EtcdArgs,
 			AllowCGNATVIP:     k3sConfig.AllowCGNATVIP,
+			VIPProvider:       k3sConfig.VIPProvider,
 		}
 
 		// Join or upgrade the control plane.
@@ -461,7 +496,9 @@ func ReconcileCluster(ctx context.Context, cfg *config.Config, options Reconcile
 		if options.Upgrade {
 			reconcileControlPlane = k3s.UpgradeJoinedControlPlane
 		}
-		if err := reconcileControlPlane(ctx, conn, serverURL, tokens, joinConfig); err != nil {
+		if err := tailnetVIP.joinControlPlane(ctx, h.Hostname, conn, func() error {
+			return reconcileControlPlane(ctx, conn, serverURL, tokens, joinConfig)
+		}); err != nil {
 			conn.Close()
 			return fmt.Errorf("failed to join control plane node %s: %w", h.Hostname, err)
 		}
@@ -501,7 +538,9 @@ func ReconcileCluster(ctx context.Context, cfg *config.Config, options Reconcile
 		if options.Upgrade {
 			reconcileWorker = k3s.UpgradeWorker
 		}
-		if err := reconcileWorker(ctx, conn, serverURL, tokens, workerConfig); err != nil {
+		if err := tailnetVIP.joinWorker(ctx, h.Hostname, conn, func() error {
+			return reconcileWorker(ctx, conn, serverURL, tokens, workerConfig)
+		}); err != nil {
 			conn.Close()
 			return fmt.Errorf("failed to join worker node %s: %w", h.Hostname, err)
 		}

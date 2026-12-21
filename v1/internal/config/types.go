@@ -56,6 +56,9 @@ func (c *Config) Validate() error {
 	}
 
 	// Cluster validation: ClusterConfig is now a simple interface - validation moved to host roles
+	if err := c.Cluster.validateVIPProvider(); err != nil {
+		return fmt.Errorf("cluster validation failed: %w", err)
+	}
 
 	if len(c.Components) == 0 {
 		return fmt.Errorf("at least one component must be defined")

@@ -771,11 +771,11 @@ func ensureNetworkPlanned(ctx context.Context, cfg *config.Config, nonInteractiv
 
 	// TODO: Implement network planning and validation
 	// For now, we'll mark it as complete if we have basic network config
-	if cfg.Network != nil && cfg.Cluster.VIP != "" {
+	if cfg.Network != nil && cfg.Cluster.ValidateVIPPresent() == nil {
 		cfg.SetupState.NetworkPlanned = true
 		cfg.SetupState.NetworkValidated = true
 		fmt.Println("✓ Network configuration present")
-		fmt.Printf("  VIP: %s\n", cfg.Cluster.VIP)
+		fmt.Printf("  VIP: %s\n", cfg.Cluster.DescribeVIP())
 		if openBAOHosts := cfg.GetHostAddresses(host.RoleOpenBAO); len(openBAOHosts) > 0 {
 			fmt.Printf("  OpenBAO Hosts: %v\n", openBAOHosts)
 		}
@@ -1067,7 +1067,7 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 				// K3s is installed but ensure registries.yaml is up to date
 				if comp.name == "k3s" && (!upgrade || !componentUpgradesAllowed(cfg, comp.name)) {
 					fmt.Println("  Syncing K3s registry configuration...")
-					if err := installK3sCluster(ctx, cfg, false); err != nil {
+					if err := installK3sCluster(ctx, cfg, configPath, false); err != nil {
 						return fmt.Errorf("failed to sync K3s registries: %w", err)
 					}
 				}
@@ -1078,7 +1078,7 @@ func installComponents(ctx context.Context, cfg *config.Config, configPath strin
 		}
 
 		// Install/upgrade the component
-		if err := installSingleComponent(ctx, cfg, comp.name, upgrade && isInstalled); err != nil {
+		if err := installSingleComponent(ctx, cfg, configPath, comp.name, upgrade && isInstalled); err != nil {
 			return fmt.Errorf("%s installation failed: %w", comp.name, err)
 		}
 
@@ -1229,6 +1229,9 @@ func installK8sComponent(ctx context.Context, cfg *config.Config, componentName 
 	// Pass cluster VIP and domain to Contour for LoadBalancer and Gateway configuration
 	if componentName == "contour" {
 		componentConfig = buildContourConfig(cfg)
+		if cfg.Cluster.UsesTailscaleVIP() {
+			fmt.Printf("  %s\n", config.TailscaleVIPNoIngress)
+		}
 	}
 
 	// Pass DNS provider config to external-dns
@@ -2017,7 +2020,7 @@ schedules:
 }
 
 // installSingleComponent installs a single component with proper configuration
-func installSingleComponent(ctx context.Context, cfg *config.Config, componentName string, upgrade bool) error {
+func installSingleComponent(ctx context.Context, cfg *config.Config, configPath, componentName string, upgrade bool) error {
 	// Get component from registry
 	comp := component.Get(componentName)
 	if comp == nil {
@@ -2026,7 +2029,7 @@ func installSingleComponent(ctx context.Context, cfg *config.Config, componentNa
 
 	// K3s is special - use cluster init logic instead of component install
 	if componentName == "k3s" {
-		return installK3sCluster(ctx, cfg, upgrade)
+		return installK3sCluster(ctx, cfg, configPath, upgrade)
 	}
 
 	// Kubernetes components are installed via kubeconfig, not SSH to a host
@@ -2193,12 +2196,12 @@ func buildComponentConfig(ctx context.Context, cfg *config.Config, componentName
 }
 
 // installK3sCluster initializes the K3s cluster using cluster init logic
-func installK3sCluster(ctx context.Context, cfg *config.Config, upgrade bool) error {
+func installK3sCluster(ctx context.Context, cfg *config.Config, configPath string, upgrade bool) error {
 	fmt.Println("  Initializing K3s cluster...")
 
 	// Call the exported cluster initialization function
 	// This handles: tokens, control plane, nodes, VIP, kubeconfig
-	if err := clustercommands.ReconcileCluster(ctx, cfg, clustercommands.ReconcileOptions{Upgrade: upgrade}); err != nil {
+	if err := clustercommands.ReconcileCluster(ctx, cfg, clustercommands.ReconcileOptions{Upgrade: upgrade, ConfigPath: configPath}); err != nil {
 		return fmt.Errorf("cluster initialization failed: %w", err)
 	}
 
@@ -2310,8 +2313,8 @@ func validateStackConfig(cfg *config.Config) error {
 	if len(cfg.GetDNSHosts()) == 0 {
 		return fmt.Errorf("no hosts with dns role configured")
 	}
-	if cfg.Cluster.VIP == "" {
-		return fmt.Errorf("cluster.vip is required")
+	if err := cfg.Cluster.ValidateVIPPresent(); err != nil {
+		return err
 	}
 
 	// Validate DNS configuration
@@ -2389,7 +2392,7 @@ func printStackPlan(cfg *config.Config, nextStep setup.Step) error {
 		if cfg.Network.Netmask != "" {
 			fmt.Printf("  Netmask: %s\n", cfg.Network.Netmask)
 		}
-		fmt.Printf("  K8s VIP: %s\n", cfg.Cluster.VIP)
+		fmt.Printf("  K8s VIP: %s\n", cfg.Cluster.DescribeVIP())
 		if openBAOHosts := cfg.GetHostAddresses(host.RoleOpenBAO); len(openBAOHosts) > 0 {
 			fmt.Printf("  OpenBAO Hosts: %v\n", openBAOHosts)
 		}
@@ -3202,6 +3205,10 @@ func saveComponentConfig(cfg *config.Config, componentName string, componentConf
 		"gateway_domain": true, // Runtime derived from cluster config
 		"version":        true, // Persisted by ComponentConfig.Version
 		"policies":       true, // Persisted in the top-level policy list
+
+		// Already in the stack config when the user set it; otherwise derived
+		// from the VIP provider.
+		"envoy_service_type": true,
 	}
 
 	// Copy component config settings
@@ -3284,7 +3291,10 @@ func createDNSZones(ctx context.Context, cfg *config.Config, configDir string) e
 	if addr, err := cfg.GetPrimaryZotAddress(); err == nil {
 		zotIP = addr
 	}
-	k8sVIP := cfg.Cluster.VIP
+	k8sVIP := cfg.Cluster.IngressVIP()
+	if cfg.Cluster.UsesTailscaleVIP() {
+		fmt.Printf("  %s\n", config.TailscaleVIPNoIngress)
+	}
 
 	// Track which zones we've processed to avoid duplicates
 	processedZones := make(map[string]bool)
@@ -3308,6 +3318,7 @@ func createDNSZones(ctx context.Context, cfg *config.Config, configDir string) e
 		DNSIP:     dnsIP,
 		ZotIP:     zotIP,
 		K8sVIP:    k8sVIP,
+		SkipK8s:   cfg.Cluster.UsesTailscaleVIP(),
 	}
 	if err := dns.InitializeInfrastructureDNS(client, infraConfig); err != nil {
 		fmt.Printf("  Warning: Failed to add infrastructure records to %s: %v\n", primaryDomain, err)
@@ -3378,6 +3389,7 @@ func createDNSZones(ctx context.Context, cfg *config.Config, configDir string) e
 				DNSIP:     dnsIP,
 				ZotIP:     zotIP,
 				K8sVIP:    k8sVIP,
+				SkipK8s:   cfg.Cluster.UsesTailscaleVIP(),
 			}
 			if err := dns.InitializeInfrastructureDNS(client, zoneInfraConfig); err != nil {
 				fmt.Printf("  Warning: Failed to add infrastructure records to %s: %v\n", zone.Name, err)
@@ -3425,8 +3437,11 @@ func buildContourConfig(cfg *config.Config) component.ComponentConfig {
 			result[key] = value
 		}
 	}
-	if cfg.Cluster.VIP != "" {
-		result["cluster_vip"] = cfg.Cluster.VIP
+	if vip := cfg.Cluster.IngressVIP(); vip != "" {
+		result["cluster_vip"] = vip
+	}
+	if cfg.Cluster.UsesTailscaleVIP() {
+		contour.DefaultToClusterIP(result)
 	}
 	if cfg.Cluster.PrimaryDomain != "" {
 		result["gateway_domain"] = cfg.Cluster.PrimaryDomain

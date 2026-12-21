@@ -103,6 +103,11 @@ cluster:
   # This IP will be managed by kube-vip and should be different from host IPs
   vip: <K8S_VIP>  # Example: "10.16.0.43"
 
+  # Optional: let Tailscale provide the API VIP instead of kube-vip. Remove vip
+  # above; setup fills it in. See docs/tailscale-integration.md.
+  # vip_provider: tailscale
+  # vip_service_name: k8s-api
+
 # Infrastructure Hosts
 # Each host can have multiple roles assigned
 # Roles: openbao, dns, zot, cluster-control-plane, cluster-worker
