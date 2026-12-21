@@ -123,6 +123,8 @@ func TestNewTailscaleConfig(t *testing.T) {
 		assert.Empty(t, cfg.Tags)
 		assert.Empty(t, cfg.AdvertiseRoutes)
 		assert.False(t, cfg.DNSConfig)
+		assert.Empty(t, cfg.TailnetDomain)
+		assert.Empty(t, cfg.TailnetDNS)
 	})
 
 	t.Run("accepts a missing component", func(t *testing.T) {
@@ -136,6 +138,8 @@ func TestNewTailscaleConfig(t *testing.T) {
     tags: ["tag:k8s-operator"]
     advertise_routes: [172.16.0.0/16]
     dns_config: true
+    tailnet_domain: tail1234.ts.net
+    tailnet_dns: 100.100.100.101
 `
 	t.Run("maps configured settings", func(t *testing.T) {
 		cfg, err := newTailscaleConfig(loadTailscaleComponent(t, configured), "id", "secret", "")
@@ -145,6 +149,8 @@ func TestNewTailscaleConfig(t *testing.T) {
 		assert.Equal(t, []string{"tag:k8s-operator"}, cfg.Tags)
 		assert.Equal(t, []string{"172.16.0.0/16"}, cfg.AdvertiseRoutes)
 		assert.True(t, cfg.DNSConfig)
+		assert.Equal(t, "tail1234.ts.net", cfg.TailnetDomain)
+		assert.Equal(t, "100.100.100.101", cfg.TailnetDNS)
 	})
 
 	t.Run("command line version wins", func(t *testing.T) {
@@ -163,5 +169,15 @@ func TestNewTailscaleConfig(t *testing.T) {
 	t.Run("rejects a non-boolean dns_config", func(t *testing.T) {
 		_, err := newTailscaleConfig(loadTailscaleComponent(t, "    dns_config: \"yes\"\n"), "id", "secret", "")
 		assert.ErrorContains(t, err, "dns_config must be true or false")
+	})
+
+	t.Run("rejects a non-string tailnet_domain", func(t *testing.T) {
+		_, err := newTailscaleConfig(loadTailscaleComponent(t, "    tailnet_domain: [a.ts.net]\n"), "id", "secret", "")
+		assert.ErrorContains(t, err, "tailnet_domain must be a string")
+	})
+
+	t.Run("rejects a non-string tailnet_dns", func(t *testing.T) {
+		_, err := newTailscaleConfig(loadTailscaleComponent(t, "    tailnet_dns: [100.100.100.100]\n"), "id", "secret", "")
+		assert.ErrorContains(t, err, "tailnet_dns must be a string")
 	})
 }
