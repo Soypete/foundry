@@ -719,3 +719,40 @@ func TestBuildContourConfigRetainsResourceSettings(t *testing.T) {
 	assert.Equal(t, cfg.Cluster.PrimaryDomain, result["gateway_domain"])
 	assert.Equal(t, "wrong", cfg.Components["contour"].Config["cluster_vip"])
 }
+
+func TestBuildContourConfigWithTailscaleVIP(t *testing.T) {
+	provider := config.VIPProviderTailscale
+	cfg := &config.Config{
+		Cluster:    config.ClusterConfig{VIP: "100.64.0.50", VIPProvider: &provider, PrimaryDomain: "example.com"},
+		Components: config.ComponentMap{},
+	}
+	result := buildContourConfig(cfg)
+	assert.NotContains(t, result, "cluster_vip")
+	assert.Equal(t, "ClusterIP", result["envoy_service_type"])
+
+	// A derived type is not saved, so a later provider change takes effect.
+	saveComponentConfig(cfg, "contour", result)
+	assert.NotContains(t, cfg.Components["contour"].Config, "envoy_service_type")
+
+	cfg.Components["contour"].Config["envoy_service_type"] = "LoadBalancer"
+	result = buildContourConfig(cfg)
+	assert.Equal(t, "LoadBalancer", result["envoy_service_type"])
+	saveComponentConfig(cfg, "contour", result)
+	assert.Equal(t, "LoadBalancer", cfg.Components["contour"].Config["envoy_service_type"])
+
+	cfg.Cluster.VIPProvider, cfg.Cluster.VIP = nil, "192.168.1.100"
+	cfg.Components = nil
+	result = buildContourConfig(cfg)
+	assert.Equal(t, "192.168.1.100", result["cluster_vip"])
+	assert.NotContains(t, result, "envoy_service_type")
+}
+
+func TestEmptyVIPIsAllowedOnlyWithTailscale(t *testing.T) {
+	cfg := &config.Config{Network: &config.NetworkConfig{}, SetupState: &setup.SetupState{}}
+	require.Error(t, validateVIPConfig(cfg))
+	require.Error(t, ensureNetworkPlanned(context.Background(), cfg, true))
+	provider := config.VIPProviderTailscale
+	cfg.Cluster.VIPProvider = &provider
+	require.NoError(t, validateVIPConfig(cfg))
+	require.NoError(t, ensureNetworkPlanned(context.Background(), cfg, true))
+}

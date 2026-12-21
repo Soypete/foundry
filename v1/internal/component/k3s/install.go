@@ -108,7 +108,7 @@ func reconcileControlPlane(ctx context.Context, executor SSHExecutor, cfg *Confi
 	}
 
 	if isInstalled {
-		if err := reconcileVIPNetwork(ctx, executor, cfg, DefaultRetryConfig()); err != nil {
+		if err := reconcileServerNetwork(ctx, executor, cfg); err != nil {
 			return fmt.Errorf("reconcile control-plane network: %w", err)
 		}
 		// K3s is already installed - apply updates idempotently
@@ -124,10 +124,14 @@ func reconcileControlPlane(ctx context.Context, executor SSHExecutor, cfg *Confi
 			}
 			for step, upgradeCommand := range upgradeCommands {
 				fmt.Printf("   Applying K3s server upgrade step %d/%d...\n", step+1, len(upgradeCommands))
-				if err := withVIPSafeRestart(ctx, executor, cfg, upgradeCommand); err != nil {
+				if err := restartServer(ctx, executor, cfg, upgradeCommand); err != nil {
 					return fmt.Errorf("K3s upgrade failed at step %d: %w", step+1, err)
 				}
 			}
+		}
+
+		if err := ensureVIPInCertificate(ctx, executor, cfg); err != nil {
+			return fmt.Errorf("update the API server certificate: %w", err)
 		}
 
 		// Track if we need to restart K3s
@@ -170,11 +174,16 @@ func reconcileControlPlane(ctx context.Context, executor SSHExecutor, cfg *Confi
 		// Restart K3s if any config changed
 		if needsRestart {
 			fmt.Println("   Restarting k3s to apply config changes...")
-			if err := withVIPSafeRestart(ctx, executor, cfg, "sudo systemctl restart k3s"); err != nil {
+			if err := restartServer(ctx, executor, cfg, "sudo systemctl restart k3s"); err != nil {
 				return fmt.Errorf("failed to restart k3s: %w", err)
 			}
 		} else {
 			fmt.Println("   ✓ No config changes, skipping restart")
+		}
+
+		if cfg.usesTailscaleVIP() {
+			fmt.Println("   ✓ Updates applied successfully")
+			return nil
 		}
 
 		// Detect network interface for kube-vip if not provided
@@ -201,7 +210,7 @@ func reconcileControlPlane(ctx context.Context, executor SSHExecutor, cfg *Confi
 	}
 
 	// Detect network interface if not provided
-	if cfg.Interface == "" {
+	if cfg.Interface == "" && !cfg.usesTailscaleVIP() {
 		iface, err := network.DetectPrimaryInterface(executor)
 		if err != nil {
 			return fmt.Errorf("failed to detect network interface: %w", err)
@@ -237,6 +246,10 @@ func reconcileControlPlane(ctx context.Context, executor SSHExecutor, cfg *Confi
 	// Step 4: Wait for K3s to be ready
 	if err := waitForK3sReady(executor, DefaultRetryConfig()); err != nil {
 		return fmt.Errorf("K3s failed to become ready: %w", err)
+	}
+
+	if cfg.usesTailscaleVIP() {
+		return nil
 	}
 
 	// Step 5: Set up kube-vip

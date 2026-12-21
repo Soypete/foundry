@@ -2,8 +2,10 @@ package dns
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -1111,4 +1113,21 @@ func TestInitializeKubernetesDNS(t *testing.T) {
 			assert.Equal(t, tt.wantRecordValue, record.Content)
 		})
 	}
+}
+
+func TestInitializeInfrastructureDNSWithoutK8s(t *testing.T) {
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	config := InfrastructureRecordConfig{
+		Zone: "example.com", OpenBAOIP: "192.168.1.10", DNSIP: "192.168.1.10", ZotIP: "192.168.1.10", SkipK8s: true,
+	}
+	require.NoError(t, InitializeInfrastructureDNS(NewClient(server.URL, "key"), config))
+	records := strings.Join(bodies, "\n")
+	assert.Contains(t, records, "zot.example.com")
+	assert.NotContains(t, records, "k8s.example.com")
 }

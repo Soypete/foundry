@@ -5,6 +5,10 @@ cluster:
   name: <CLUSTER_NAME>  # e.g., homelab, production
   primary_domain: <PRIMARY_DOMAIN>  # e.g., lab.local, example.com
   vip: <VIP>  # K3s API VIP, e.g., 192.168.1.100
+  # Optional: let Tailscale provide the API VIP instead of kube-vip. Remove vip
+  # above; setup fills it in. See docs/tailscale-integration.md.
+  # vip_provider: tailscale
+  # vip_service_name: k8s-api
 
 network:
   gateway: <GATEWAY>  # e.g., 192.168.1.1
