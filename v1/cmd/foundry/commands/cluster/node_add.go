@@ -65,8 +65,8 @@ func runNodeAdd(ctx context.Context, cmd *cli.Command) error {
 	if cfg.Cluster.Name == "" {
 		return fmt.Errorf("cluster configuration not found")
 	}
-	if cfg.Network == nil {
-		return fmt.Errorf("network configuration required")
+	if cfg.Network == nil || cfg.Cluster.VIP == "" {
+		return fmt.Errorf("network configuration with k8s_vip required")
 	}
 
 	// Get host from registry
@@ -98,6 +98,9 @@ func runNodeAdd(ctx context.Context, cmd *cli.Command) error {
 	fmt.Printf("Adding node %s to cluster %s...\n", hostname, cfg.Cluster.Name)
 	if err := addNodeToCluster(ctx, hostname, nodeRole, cfg); err != nil {
 		return fmt.Errorf("failed to add node: %w", err)
+	}
+	if err := reconcileARM64NodeTaints(ctx, hostname); err != nil {
+		return fmt.Errorf("failed to apply architecture scheduling protection: %w", err)
 	}
 
 	// Apply labels if specified
@@ -256,50 +259,50 @@ func addNodeToCluster(ctx context.Context, hostname string, nodeRole *k3s.Determ
 	defer conn.Close()
 
 	// Step 4: Build K3s config
-	var targetHost *host.Host
-	for _, candidate := range cfg.Hosts {
-		if candidate.Hostname == hostname {
-			targetHost = candidate
-			break
-		}
-	}
-	if targetHost == nil {
-		return fmt.Errorf("host %s is not present in configuration", hostname)
-	}
-	// Joins address the API over the cluster's own endpoint, which is the VIP
-	// only when one is deployed. With a single control plane it is that node's
-	// address; using cfg.Cluster.VIP unconditionally here produced
-	// "https://:6443" for a VIP-less cluster.
-	joinEndpoint, err := cfg.APIEndpoint()
-	if err != nil {
-		return fmt.Errorf("cannot determine the API endpoint to join: %w", err)
-	}
-	if joinEndpoint == "" {
-		return fmt.Errorf("cannot determine the API endpoint to join: no control plane host is configured")
-	}
-	serverURL := fmt.Sprintf("https://%s:6443", joinEndpoint)
+	serverURL := fmt.Sprintf("https://%s:6443", cfg.Cluster.VIP)
 	k3sConfig := &k3s.Config{
-		ClusterInit:  false,
-		ServerURL:    serverURL,
-		ClusterToken: tokens.ClusterToken,
-		AgentToken:   tokens.AgentToken,
-		VIP:          deployedVIP(cfg),
+		ClusterInit:   false,
+		ServerURL:     serverURL,
+		ClusterToken:  tokens.ClusterToken,
+		AgentToken:    tokens.AgentToken,
+		VIP:           cfg.Cluster.VIP,
+		AllowCGNATVIP: cfg.Cluster.AllowCGNATVIP,
 		TLSSANs: []string{
+			cfg.Cluster.VIP,
 			fmt.Sprintf("%s.%s", cfg.Cluster.Name, cfg.Cluster.PrimaryDomain),
 		},
 		DisableComponents: []string{"traefik", "servicelb"},
 	}
-	if err := applyHostNetwork(targetHost, k3sConfig, cfg); err != nil {
-		return err
-	}
-	if err := k3s.ResolveNodeNetwork(conn, k3sConfig); err != nil {
-		return fmt.Errorf("failed to resolve node network: %w", err)
+	if targetHost, err := host.Get(hostname); err == nil {
+		k3sConfig.TLSSANs = append(k3sConfig.TLSSANs, tailscaleSANs([]*host.Host{targetHost})...)
 	}
 
 	// Parse additional registries from component config
+	hasVersionPin := false
 	if k3sCompCfg, exists := cfg.Components["k3s"]; exists {
+		if k3sCompCfg.Version != nil {
+			k3sConfig.Version = *k3sCompCfg.Version
+			hasVersionPin = k3sConfig.Version != "" && k3sConfig.Version != "latest"
+		}
 		k3sConfig.AdditionalRegistries = k3s.ParseAdditionalRegistries(k3sCompCfg.Config)
 	}
+	controlPlanes := cfg.GetClusterControlPlaneHosts()
+	if len(controlPlanes) == 0 {
+		return fmt.Errorf("no control plane host is configured")
+	}
+	controlPlaneConn, err := connectToHost(controlPlanes[0].Hostname)
+	if err != nil {
+		return fmt.Errorf("failed to connect to control plane %s: %w", controlPlanes[0].Hostname, err)
+	}
+	installedVersion, err := k3s.GetInstalledVersion(controlPlaneConn)
+	controlPlaneConn.Close()
+	if err != nil {
+		return fmt.Errorf("failed to resolve the cluster K3s version: %w", err)
+	}
+	if hasVersionPin && strings.TrimPrefix(k3sConfig.Version, "v") != strings.TrimPrefix(installedVersion, "v") {
+		return fmt.Errorf("K3s version pin %s does not match the current cluster version %s; upgrade the cluster before you add a node", k3sConfig.Version, installedVersion)
+	}
+	k3sConfig.Version = installedVersion
 
 	// Add registry config if Zot is configured
 	if zotAddr, err := cfg.GetPrimaryZotAddress(); err == nil {
@@ -309,6 +312,16 @@ func addNodeToCluster(ctx context.Context, hostname string, nodeRole *k3s.Determ
 	// Step 5: Join node based on role
 	if nodeRole.IsControlPlane {
 		fmt.Printf("Joining %s as control plane node...\n", hostname)
+		if err := reconcileClusterNetwork(ctx, cfg, false); err != nil {
+			return err
+		}
+		networkHost, err := host.Get(hostname)
+		if err != nil {
+			return err
+		}
+		if err := k3s.PrepareVIPHost(k3s.NetworkHost{Name: hostname, Address: networkHost.Address, Executor: conn}); err != nil {
+			return err
+		}
 		if err := k3s.JoinControlPlane(ctx, conn, serverURL, tokens, k3sConfig); err != nil {
 			return fmt.Errorf("failed to join control plane: %w", err)
 		}
@@ -380,6 +393,41 @@ func applyNodeLabelsAfterJoin(ctx context.Context, nodeName string, labels map[s
 
 	// Apply labels
 	return client.SetNodeLabels(ctx, nodeName, labels)
+}
+
+func reconcileARM64NodeTaints(ctx context.Context, nodeName string) error {
+	resolver, err := secrets.NewOpenBAOResolver("", "")
+	if err != nil {
+		return fmt.Errorf("failed to create OpenBAO resolver: %w", err)
+	}
+
+	client, err := k8s.NewClientFromOpenBAO(ctx, resolver, "foundry-core/k3s/kubeconfig", "value")
+	if err != nil {
+		return fmt.Errorf("failed to create Kubernetes client: %w", err)
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if _, err := client.GetNodeLabels(ctx, nodeName); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("node %s did not appear in the Kubernetes API", nodeName)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	updatedNodes, err := client.EnsureARM64NodeTaints(ctx)
+	if err != nil {
+		return err
+	}
+	if updatedNodes > 0 {
+		fmt.Printf("Applied the ARM64 scheduling taint to %d node(s)\n", updatedNodes)
+	}
+	return nil
 }
 
 // maybeUpdateLonghornReplicaCount checks if Longhorn is installed and updates

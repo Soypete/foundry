@@ -11,6 +11,6 @@ var Command = &cli.Command{
 		InstallCommand,
 		StatusCommand,
 		ValidateCommand,
-		DoctorCommand,
+		PoliciesCommand,
 	},
 }

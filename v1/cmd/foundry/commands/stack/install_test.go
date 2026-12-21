@@ -126,6 +126,98 @@ func writeTestConfigFile(t *testing.T, cfg *config.Config) string {
 	return configPath
 }
 
+func TestComponentUpgradesAllowed(t *testing.T) {
+	disallow := false
+	cfg := &config.Config{Components: config.ComponentMap{
+		"pinned-off": {AllowUpgrades: &disallow},
+		"legacy":     {},
+	}}
+
+	assert.False(t, componentUpgradesAllowed(cfg, "pinned-off"))
+	assert.True(t, componentUpgradesAllowed(cfg, "legacy"))
+	assert.True(t, componentUpgradesAllowed(cfg, "not-configured"))
+}
+
+func TestComponentMarkedInstalled(t *testing.T) {
+	cfg := &config.Config{Components: config.ComponentMap{
+		"installed": {Config: map[string]any{"installed": true}},
+		"pending":   {Config: map[string]any{"installed": false}},
+	}}
+
+	assert.True(t, componentMarkedInstalled(cfg, "installed"))
+	assert.False(t, componentMarkedInstalled(cfg, "pending"))
+	assert.False(t, componentMarkedInstalled(cfg, "missing"))
+}
+
+func TestDefaultComponentConfigsShowUpgradeControls(t *testing.T) {
+	components := defaultComponentConfigs()
+
+	assert.Len(t, components, 16)
+	for name, componentConfig := range components {
+		require.NotNil(t, componentConfig.AllowUpgrades, name)
+		assert.True(t, *componentConfig.AllowUpgrades, name)
+		assert.Nil(t, componentConfig.Version, name)
+	}
+	assert.Contains(t, components, "kyverno")
+	assert.Equal(t, true, components["gateway-controller"].Config["enabled"])
+}
+
+func TestDefaultComponentValuesDoNotEnableIngress(t *testing.T) {
+	cfg := &config.Config{
+		Cluster: config.ClusterConfig{PrimaryDomain: "example.com"},
+		Components: config.ComponentMap{
+			"storage": {Config: map[string]any{"values": map[string]interface{}{
+				"ingress": map[string]interface{}{"enabled": true},
+			}}},
+			"seaweedfs": {Config: map[string]any{"values": map[string]interface{}{
+				"filer": map[string]interface{}{"ingress": map[string]interface{}{"enabled": true}},
+				"s3":    map[string]interface{}{"ingress": map[string]interface{}{"enabled": true}},
+			}}},
+			"prometheus": {Config: map[string]any{"values": map[string]interface{}{
+				"prometheus": map[string]interface{}{"ingress": map[string]interface{}{"enabled": true}},
+			}}},
+			"loki": {Config: map[string]any{"values": map[string]interface{}{
+				"gateway": map[string]interface{}{"ingress": map[string]interface{}{"enabled": true}},
+			}}},
+			"grafana": {Config: map[string]any{"values": map[string]interface{}{
+				"ingress": map[string]interface{}{"enabled": true},
+			}}},
+		},
+	}
+
+	storageValues := buildStorageConfig(context.Background(), cfg)["values"].(map[string]interface{})
+	assert.NotContains(t, storageValues, "ingress")
+
+	seaweedValues := buildSeaweedFSConfig(cfg)["values"].(map[string]interface{})
+	assert.NotContains(t, seaweedValues["filer"].(map[string]interface{}), "ingress")
+	assert.NotContains(t, seaweedValues["s3"].(map[string]interface{}), "ingress")
+
+	prometheusValues := buildPrometheusConfig(cfg)["values"].(map[string]interface{})
+	assert.NotContains(t, prometheusValues["prometheus"].(map[string]interface{}), "ingress")
+
+	lokiValues := buildLokiConfig(cfg)["values"].(map[string]interface{})
+	assert.NotContains(t, lokiValues["gateway"].(map[string]interface{}), "ingress")
+
+	grafanaValues := buildGrafanaConfig(cfg)["values"].(map[string]interface{})
+	assert.NotContains(t, grafanaValues, "ingress")
+}
+
+func TestApplyComponentVersion(t *testing.T) {
+	version := "v1.34.3+k3s1"
+	cfg := &config.Config{Components: config.ComponentMap{
+		"k3s": {Version: &version},
+		"zot": {},
+	}}
+
+	runtimeConfig := component.ComponentConfig{}
+	applyComponentVersion(cfg, "k3s", runtimeConfig)
+	assert.Equal(t, version, runtimeConfig["version"])
+
+	unpinnedConfig := component.ComponentConfig{}
+	applyComponentVersion(cfg, "zot", unpinnedConfig)
+	assert.NotContains(t, unpinnedConfig, "version")
+}
+
 func TestValidateStackConfig(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -555,13 +647,13 @@ func TestRunStackInstallDryRun(t *testing.T) {
 }
 
 func TestComponentEnabled_GatewayController(t *testing.T) {
-	// Absent from config -> disabled
+	// Absent from config -> enabled by default
 	cfg := &config.Config{Components: config.ComponentMap{}}
-	assert.False(t, componentEnabled(cfg, "gateway-controller"))
+	assert.True(t, componentEnabled(cfg, "gateway-controller"))
 
-	// Present but enabled not set -> disabled
+	// Present but enabled not set -> enabled by default
 	cfg.Components["gateway-controller"] = config.ComponentConfig{Config: map[string]any{}}
-	assert.False(t, componentEnabled(cfg, "gateway-controller"))
+	assert.True(t, componentEnabled(cfg, "gateway-controller"))
 
 	// enabled: false -> disabled
 	cfg.Components["gateway-controller"] = config.ComponentConfig{Config: map[string]any{"enabled": false}}
@@ -571,8 +663,33 @@ func TestComponentEnabled_GatewayController(t *testing.T) {
 	cfg.Components["gateway-controller"] = config.ComponentConfig{Config: map[string]any{"enabled": true}}
 	assert.True(t, componentEnabled(cfg, "gateway-controller"))
 
-	// gateway-controller is registered as opt-in
-	assert.True(t, optInComponents["gateway-controller"])
+	// gateway-controller supports an explicit enabled switch.
+	assert.True(t, toggleableComponents["gateway-controller"])
+}
+
+func TestComponentEnabledKyverno(t *testing.T) {
+	require.True(t, toggleableComponents["kyverno"])
+	cfg := createTestConfig(t)
+	assert.True(t, componentEnabled(cfg, "kyverno"))
+	for _, enabled := range []bool{true, false} {
+		cfg.Components = config.ComponentMap{"kyverno": {Config: map[string]any{"enabled": enabled}}}
+		assert.Equal(t, enabled, componentEnabled(cfg, "kyverno"))
+	}
+	// A disabled component must not even attempt to read a kubeconfig.
+	t.Setenv("FOUNDRY_CONFIG_DIR", t.TempDir())
+	require.NoError(t, reconcileConfiguredPolicies(context.Background(), cfg))
+	configPath := filepath.Join(t.TempDir(), "stack.yaml")
+	require.NoError(t, config.Save(cfg, configPath))
+	require.ErrorContains(t, ApplyPolicies(context.Background(), configPath), "Kyverno is disabled")
+}
+
+func TestPolicyReconcileDoesNotDependOnChartUpgradePermission(t *testing.T) {
+	cfg := createTestConfig(t)
+	denyUpgrade := false
+	cfg.Components = config.ComponentMap{"kyverno": {AllowUpgrades: &denyUpgrade}}
+	t.Setenv("FOUNDRY_CONFIG_DIR", t.TempDir())
+	// Reconciliation must proceed to kubeconfig access even with upgrades disabled.
+	require.ErrorContains(t, reconcileConfiguredPolicies(context.Background(), cfg), "read kubeconfig")
 }
 
 func TestBuildGatewayControllerConfig_FlowsStackKeys(t *testing.T) {
@@ -589,4 +706,16 @@ func TestBuildGatewayControllerConfig_FlowsStackKeys(t *testing.T) {
 	assert.Equal(t, "1.2.3", tag)
 	interval, _ := cc.GetString("interval")
 	assert.Equal(t, "30s", interval)
+}
+
+func TestBuildContourConfigRetainsResourceSettings(t *testing.T) {
+	cfg := createTestConfig(t)
+	values := map[string]interface{}{"contour": map[string]interface{}{"resources": map[string]interface{}{"limits": map[string]interface{}{"memory": "1Gi"}}}}
+	cfg.Components["contour"] = config.ComponentConfig{Config: map[string]interface{}{"values": values, "replica_count": 3, "cluster_vip": "wrong", "gateway_domain": "wrong"}}
+	result := buildContourConfig(cfg)
+	assert.Equal(t, values, result["values"])
+	assert.Equal(t, 3, result["replica_count"])
+	assert.Equal(t, cfg.Cluster.VIP, result["cluster_vip"])
+	assert.Equal(t, cfg.Cluster.PrimaryDomain, result["gateway_domain"])
+	assert.Equal(t, "wrong", cfg.Components["contour"].Config["cluster_vip"])
 }

@@ -2,6 +2,9 @@ package seaweedfs
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,17 +25,20 @@ func TestInstall_Success(t *testing.T) {
 	}
 
 	cfg := &Config{
-		Version:        "4.0.401",
-		Namespace:      "seaweedfs",
-		MasterReplicas: 1,
-		VolumeReplicas: 1,
-		FilerReplicas:  1,
-		StorageSize:    "50Gi",
-		S3Enabled:      true,
-		S3Port:         8333,
-		AccessKey:      "test-key",
-		SecretKey:      "test-secret",
-		Values:         map[string]interface{}{},
+		Version:          "4.0.401",
+		Namespace:        "seaweedfs",
+		MasterReplicas:   1,
+		VolumeReplicas:   1,
+		FilerReplicas:    1,
+		StorageSize:      "50Gi",
+		S3Enabled:        true,
+		S3Port:           8333,
+		AccessKey:        "test-key",
+		SecretKey:        "test-secret",
+		IngressEnabled:   true,
+		IngressHostFiler: "seaweedfs.example.com",
+		IngressHostS3:    "s3.example.com",
+		Values:           map[string]interface{}{},
 	}
 	err := Install(context.Background(), helmClient, k8sClient, cfg)
 	require.NoError(t, err)
@@ -41,6 +47,7 @@ func TestInstall_Success(t *testing.T) {
 	require.Len(t, helmClient.reposAdded, 1)
 	assert.Equal(t, seaweedfsRepoName, helmClient.reposAdded[0].Name)
 	assert.Equal(t, seaweedfsRepoURL, helmClient.reposAdded[0].URL)
+	assert.Equal(t, []string{"seaweedfs"}, k8sClient.namespacesCreated)
 
 	// Verify chart was installed
 	require.Len(t, helmClient.chartsInstalled, 1)
@@ -74,15 +81,25 @@ func TestInstall_AlreadyInstalled(t *testing.T) {
 		MasterReplicas: 1,
 		VolumeReplicas: 1,
 		FilerReplicas:  1,
+		S3Enabled:      true,
+		S3Port:         8333,
 		AccessKey:      "test-key",
 		SecretKey:      "test-secret",
+		Buckets:        []string{"loki"},
 		Values:         map[string]interface{}{},
 	}
 	err := Install(context.Background(), helmClient, k8sClient, cfg)
 	require.NoError(t, err)
 
-	// Should not install again
+	// A deployed release must still be reconciled.
 	assert.Empty(t, helmClient.chartsInstalled)
+	require.Len(t, helmClient.upgradeCalls, 1)
+	require.Len(t, k8sClient.manifests, 2)
+	assert.Contains(t, k8sClient.manifests[1], "head-bucket")
+	assert.Contains(t, k8sClient.manifests[1], "create-bucket")
+	assert.Contains(t, k8sClient.manifests[1], "secretKeyRef")
+	assert.NotContains(t, k8sClient.manifests[1], "test-secret")
+	assert.NotContains(t, k8sClient.manifests[1], "|| true")
 }
 
 func TestInstall_NilHelmClient(t *testing.T) {
@@ -99,6 +116,22 @@ func TestInstall_NilHelmClient(t *testing.T) {
 	err := Install(context.Background(), nil, &mockK8sClient{}, cfg)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "helm client cannot be nil")
+}
+
+func TestInstall_RejectsS3SecretReadFailure(t *testing.T) {
+	helmClient := &mockHelmClient{}
+	k8sClient := &mockK8sClient{secretErr: assert.AnError}
+	cfg := &Config{
+		Namespace: "seaweedfs",
+		S3Enabled: true,
+		AccessKey: "test-key",
+		SecretKey: "test-secret",
+	}
+
+	err := Install(context.Background(), helmClient, k8sClient, cfg)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to read existing S3 credentials secret")
 }
 
 func TestInstall_NilConfig(t *testing.T) {
@@ -206,6 +239,8 @@ func TestBuildHelmValues_Basic(t *testing.T) {
 		StorageSize:    "50Gi",
 		S3Enabled:      true,
 		S3Port:         8333,
+		AccessKey:      "test-key",
+		SecretKey:      "test-secret",
 		Values:         map[string]interface{}{},
 	}
 
@@ -236,6 +271,171 @@ func TestBuildHelmValues_Basic(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, true, s3Config["enabled"])
 	assert.Equal(t, 8333, s3Config["port"])
+	assert.Equal(t, true, s3Config["enableAuth"])
+	assert.Equal(t, seaweedfsS3Secret, s3Config["existingConfigSecret"])
+	assert.Equal(t, false, s3Config["ingress"].(map[string]interface{})["enabled"])
+	assert.Equal(t, false, filerConfig["ingress"].(map[string]interface{})["enabled"])
+}
+
+func TestReconcileGatewayRoutes(t *testing.T) {
+	k8sClient := &mockK8sClient{}
+	cfg := &Config{
+		Namespace:        "seaweedfs",
+		S3Enabled:        true,
+		S3Port:           8333,
+		IngressEnabled:   true,
+		IngressHostFiler: "seaweedfs.example.com",
+		IngressHostS3:    "s3.example.com",
+	}
+
+	err := reconcileGatewayRoutes(context.Background(), k8sClient, cfg)
+
+	require.NoError(t, err)
+	require.Len(t, k8sClient.manifests, 1)
+	manifest := k8sClient.manifests[0]
+	assert.Contains(t, manifest, `"name":"seaweedfs-filer"`)
+	assert.Contains(t, manifest, `"name":"seaweedfs-filer-http-redirect"`)
+	assert.Contains(t, manifest, `"name":"seaweedfs-s3"`)
+	assert.Contains(t, manifest, `"hostnames":["s3.example.com"]`)
+	assert.Len(t, strings.Split(manifest, "\n---\n"), 3)
+}
+
+func TestReconcileGatewayRoutesApplyError(t *testing.T) {
+	k8sClient := &mockK8sClient{applyManifestErr: assert.AnError}
+	cfg := &Config{
+		Namespace:        "seaweedfs",
+		IngressEnabled:   true,
+		IngressHostFiler: "seaweedfs.example.com",
+	}
+
+	err := reconcileGatewayRoutes(context.Background(), k8sClient, cfg)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "apply SeaweedFS Gateway API routes")
+}
+
+func TestReconcileGatewayRoutesRemovesDisabledRoutes(t *testing.T) {
+	k8sClient := &mockK8sClient{}
+	cfg := &Config{Namespace: "seaweedfs"}
+
+	err := reconcileGatewayRoutes(context.Background(), k8sClient, cfg)
+
+	require.NoError(t, err)
+	require.Len(t, k8sClient.deletedResources, 3)
+	assert.Equal(t, "seaweedfs-filer", k8sClient.deletedResources[0].name)
+	assert.Equal(t, "seaweedfs-filer-http-redirect", k8sClient.deletedResources[1].name)
+	assert.Equal(t, "seaweedfs-s3", k8sClient.deletedResources[2].name)
+	assert.Equal(t, "httproutes", k8sClient.deletedResources[0].gvr.Resource)
+}
+
+func TestReconcileGatewayRoutesDeleteError(t *testing.T) {
+	k8sClient := &mockK8sClient{deleteResourceErr: assert.AnError}
+	cfg := &Config{Namespace: "seaweedfs"}
+
+	err := reconcileGatewayRoutes(context.Background(), k8sClient, cfg)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "remove SeaweedFS Gateway API route seaweedfs-filer")
+}
+
+func TestReconcileGatewayRoutesRemovesDisabledS3Route(t *testing.T) {
+	k8sClient := &mockK8sClient{}
+	cfg := &Config{
+		Namespace:        "seaweedfs",
+		IngressEnabled:   true,
+		IngressHostFiler: "seaweedfs.example.com",
+	}
+
+	err := reconcileGatewayRoutes(context.Background(), k8sClient, cfg)
+
+	require.NoError(t, err)
+	require.Len(t, k8sClient.deletedResources, 1)
+	assert.Equal(t, "seaweedfs-s3", k8sClient.deletedResources[0].name)
+}
+
+func TestBuildS3SecretManifest(t *testing.T) {
+	cfg := &Config{
+		Namespace: "seaweedfs",
+		AccessKey: "test-key",
+		SecretKey: "test-secret",
+	}
+
+	manifest, err := buildS3SecretManifest(cfg, nil)
+	require.NoError(t, err)
+	assert.False(t, strings.Contains(manifest, "test-secret"))
+
+	var secret struct {
+		Metadata struct {
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+		Data map[string]string `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(manifest), &secret))
+	assert.Equal(t, seaweedfsS3Secret, secret.Metadata.Name)
+	assert.Equal(t, "seaweedfs", secret.Metadata.Namespace)
+
+	encodedConfig, ok := secret.Data["seaweedfs_s3_config"]
+	require.True(t, ok)
+	decodedConfig, err := base64.StdEncoding.DecodeString(encodedConfig)
+	require.NoError(t, err)
+	assert.Contains(t, string(decodedConfig), `"accessKey":"test-key"`)
+	assert.Contains(t, string(decodedConfig), `"secretKey":"test-secret"`)
+}
+
+func TestBuildS3SecretManifest_RequiresCredentials(t *testing.T) {
+	_, err := buildS3SecretManifest(&Config{Namespace: "seaweedfs"}, nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "access_key and secret_key are required")
+}
+
+func TestMergeS3IdentityConfig_PreservesSupplementalIdentities(t *testing.T) {
+	existing := []byte(`{
+		"identities": [
+			{
+				"name": "asset-cache",
+				"credentials": [{"accessKey": "cache-key", "secretKey": "cache-secret"}],
+				"actions": ["Read", "Write", "List"]
+			},
+			{
+				"name": "foundry-admin",
+				"credentials": [{"accessKey": "old-key", "secretKey": "old-secret"}],
+				"actions": ["Admin"]
+			}
+		],
+		"extra": "preserved"
+	}`)
+
+	encoded, err := mergeS3IdentityConfig(existing, "new-key", "new-secret")
+	require.NoError(t, err)
+
+	var config struct {
+		Identities []struct {
+			Name        string `json:"name"`
+			Credentials []struct {
+				AccessKey string `json:"accessKey"`
+				SecretKey string `json:"secretKey"`
+			} `json:"credentials"`
+		} `json:"identities"`
+		Extra string `json:"extra"`
+	}
+	require.NoError(t, json.Unmarshal(encoded, &config))
+	require.Len(t, config.Identities, 2)
+	assert.Equal(t, "asset-cache", config.Identities[0].Name)
+	assert.Equal(t, "cache-key", config.Identities[0].Credentials[0].AccessKey)
+	assert.Equal(t, "foundry-admin", config.Identities[1].Name)
+	assert.Equal(t, "new-key", config.Identities[1].Credentials[0].AccessKey)
+	assert.Equal(t, "new-secret", config.Identities[1].Credentials[0].SecretKey)
+	assert.Equal(t, "preserved", config.Extra)
+	assert.NotContains(t, string(encoded), "old-secret")
+}
+
+func TestMergeS3IdentityConfig_RejectsInvalidExistingConfig(t *testing.T) {
+	_, err := mergeS3IdentityConfig([]byte(`{"identities":`), "new-key", "new-secret")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "existing SeaweedFS S3 configuration is invalid")
 }
 
 func TestBuildHelmValues_MultiReplica(t *testing.T) {

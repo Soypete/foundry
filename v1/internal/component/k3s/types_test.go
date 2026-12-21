@@ -150,6 +150,25 @@ func TestConfig_Validate(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "valid pinned version",
+			config: &Config{
+				Version:     "v1.34.3+k3s1",
+				VIP:         "192.168.1.100",
+				ClusterInit: true,
+			},
+			wantErr: false,
+		},
+		{
+			name: "invalid pinned version",
+			config: &Config{
+				Version:     "newest",
+				VIP:         "192.168.1.100",
+				ClusterInit: true,
+			},
+			wantErr: true,
+			errMsg:  "version",
+		},
+		{
 			name: "valid joining node with cluster token",
 			config: &Config{
 				VIP:          "192.168.1.100",
@@ -170,13 +189,12 @@ func TestConfig_Validate(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			// A single control plane cluster deploys no kube-vip, so an empty
-			// VIP is a valid configuration rather than a missing field.
-			name: "missing VIP is allowed",
+			name: "missing VIP",
 			config: &Config{
 				ClusterInit: true,
 			},
-			wantErr: false,
+			wantErr: true,
+			errMsg:  "VIP is required",
 		},
 		{
 			name: "invalid VIP format",
@@ -213,7 +231,7 @@ func TestConfig_Validate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			err := tt.config.Validate()
 			if tt.wantErr {
-				require.Error(t, err)
+				assert.Error(t, err)
 				assert.Contains(t, err.Error(), tt.errMsg)
 			} else {
 				assert.NoError(t, err)

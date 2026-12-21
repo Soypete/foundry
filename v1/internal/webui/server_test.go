@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/catalystcommunity/foundry/v1/internal/config"
+	"github.com/catalystcommunity/foundry/v1/internal/console"
 	"github.com/catalystcommunity/foundry/v1/internal/discovery"
 	"github.com/catalystcommunity/foundry/v1/internal/host"
 	"github.com/catalystcommunity/foundry/v1/internal/topology"
@@ -143,6 +145,52 @@ func TestRuntimeAndOverviewAreAuthenticated(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, response.Code)
 }
 
+func TestPolicyCatalogCanBeViewedAndApplied(t *testing.T) {
+	applied := make(chan struct{}, 1)
+	server, token, configPath := newTestServer(t, func(context.Context, string) error {
+		t.Error("policy settings must not apply the stack")
+		return nil
+	})
+	server.applyPolicies = func(context.Context, string) error {
+		applied <- struct{}{}
+		return nil
+	}
+
+	response := performRequest(server.Handler(), http.MethodGet, "/api/v1/policies", nil, token, "")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var catalog PolicyCatalogView
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &catalog))
+	require.Len(t, catalog.Policies, 46)
+	assert.Equal(t, "2716f4a26a3c27590a1d6d960dee4ce043e4fa4a", catalog.Source.Commit)
+
+	response = performRequest(server.Handler(), http.MethodPut, "/api/v1/policies", map[string]any{
+		"policies": []map[string]string{{"name": "disallow-host-path", "state": "Enforce"}},
+		"confirm":  false,
+	}, token, "")
+	assert.Equal(t, http.StatusBadRequest, response.Code)
+
+	response = performRequest(server.Handler(), http.MethodPut, "/api/v1/policies", map[string]any{
+		"policies": []map[string]string{{"name": "disallow-host-path", "state": "Enforce"}},
+		"confirm":  true,
+	}, token, "")
+	require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+	select {
+	case <-applied:
+	case <-time.After(2 * time.Second):
+		t.Fatal("policy apply callback was not called")
+	}
+
+	saved, err := config.Load(configPath)
+	require.NoError(t, err)
+	require.Len(t, saved.Policies, 46)
+	states := make(map[string]string, len(saved.Policies))
+	for _, policy := range saved.Policies {
+		states[policy.Name] = policy.State
+	}
+	assert.Equal(t, "Enforce", states["disallow-host-path"])
+	assert.Equal(t, "Disabled", states["verify-image"])
+}
+
 func newTestServer(t *testing.T, apply ApplyFunc) (*Server, string, string) {
 	t.Helper()
 	configPath := filepath.Join(t.TempDir(), "stack.yaml")
@@ -159,6 +207,54 @@ func newTestServer(t *testing.T, apply ApplyFunc) (*Server, string, string) {
 	server, err := New(Options{ConfigPath: configPath, Auth: auth, Apply: apply})
 	require.NoError(t, err)
 	return server, token, configPath
+}
+
+func TestPolicyApplyUnavailableDoesNotSave(t *testing.T) {
+	server, token, path := newTestServer(t, nil)
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	response := performRequest(server.Handler(), http.MethodPut, "/api/v1/policies", map[string]any{
+		"confirm": true, "policies": []map[string]string{{"name": "disallow-default-namespace", "state": "Disabled"}},
+	}, token, "")
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+}
+
+func TestPolicyOverrideValidationAndPersistence(t *testing.T) {
+	server, token, path := newTestServer(t, nil)
+	server.applyPolicies = func(context.Context, string) error { return fmt.Errorf("cluster is offline") }
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	response := performRequest(server.Handler(), http.MethodPut, "/api/v1/policies", map[string]any{
+		"confirm": true, "policies": []map[string]string{{"name": "restrict-image-registries", "state": "Enforce"}},
+	}, token, "")
+	require.Equal(t, http.StatusBadRequest, response.Code)
+	assert.Contains(t, response.Body.String(), "requires a custom manifest")
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+
+	manifest := "apiVersion: policies.kyverno.io/v1\nkind: ValidatingPolicy\nmetadata:\n  name: require-labels\nspec:\n  validations:\n    - expression: 'true'\n"
+	response = performRequest(server.Handler(), http.MethodPut, "/api/v1/policies", map[string]any{
+		"confirm": true, "policies": []map[string]string{{"name": "require-labels", "state": "Audit", "manifest": manifest}},
+	}, token, "")
+	require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+	var queued Job
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &queued))
+	failed := waitForJobState(t, server, token, queued.ID, "failed")
+	assert.Contains(t, failed.Message, "cluster is offline")
+	response = performRequest(server.Handler(), http.MethodGet, "/api/v1/policies", nil, token, "")
+	require.Equal(t, http.StatusOK, response.Code)
+	var catalog PolicyCatalogView
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &catalog))
+	for _, policy := range catalog.Policies {
+		if policy.Name == "require-labels" {
+			assert.Equal(t, manifest, policy.Manifest)
+			assert.Equal(t, "Audit", string(policy.State))
+		}
+	}
 }
 
 func validWizard() WizardConfig {
@@ -193,4 +289,133 @@ func nodeIDs(nodes []topology.Node) []string {
 		ids = append(ids, node.ID)
 	}
 	return ids
+}
+
+func TestApplyJobCapturesConsoleOutput(t *testing.T) {
+	server, token, _ := newTestServer(t, func(_ context.Context, _ string) error {
+		fmt.Println("Joining worker node ht0-labpi...")
+		fmt.Println("✓ Worker node ht0-labpi joined")
+		return nil
+	})
+
+	accepted := performRequest(server.Handler(), http.MethodPost, "/api/v1/apply/current", nil, token, "")
+	require.Equal(t, http.StatusAccepted, accepted.Code)
+
+	var queued Job
+	require.NoError(t, json.Unmarshal(accepted.Body.Bytes(), &queued))
+
+	job := waitForJobState(t, server, token, queued.ID, "complete")
+	assert.Contains(t, job.Log, "Joining worker node ht0-labpi...")
+	assert.Contains(t, job.Log, "✓ Worker node ht0-labpi joined")
+}
+
+func TestApplyJobAsksTheBrowserForAPassword(t *testing.T) {
+	answered := make(chan string, 1)
+	server, token, _ := newTestServer(t, func(_ context.Context, _ string) error {
+		secret, err := console.AskPassword("Enter root password: ")
+		if err != nil {
+			return err
+		}
+		answered <- secret
+		return nil
+	})
+
+	accepted := performRequest(server.Handler(), http.MethodPost, "/api/v1/apply/current", nil, token, "")
+	require.Equal(t, http.StatusAccepted, accepted.Code)
+	var queued Job
+	require.NoError(t, json.Unmarshal(accepted.Body.Bytes(), &queued))
+
+	// The job publishes the question and waits for the browser
+	job := waitForJobPrompt(t, server, token, queued.ID)
+	require.NotNil(t, job.Prompt)
+	assert.Equal(t, "Enter root password:", job.Prompt.Message)
+	assert.True(t, job.Prompt.Secret)
+
+	reply := performRequest(server.Handler(), http.MethodPost,
+		"/api/v1/jobs/"+queued.ID+"/prompt",
+		map[string]string{"prompt_id": job.Prompt.ID, "value": "hunter2"}, token, "")
+	require.Equal(t, http.StatusOK, reply.Code)
+
+	select {
+	case secret := <-answered:
+		assert.Equal(t, "hunter2", secret)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the operation never received the password")
+	}
+
+	final := waitForJobState(t, server, token, queued.ID, "complete")
+	assert.Nil(t, final.Prompt, "the prompt must clear once answered")
+}
+
+func TestJobPromptRejectsUnknownAndStalePrompts(t *testing.T) {
+	server, token, _ := newTestServer(t, nil)
+
+	missing := performRequest(server.Handler(), http.MethodPost, "/api/v1/jobs/does-not-exist/prompt",
+		map[string]string{"prompt_id": "x", "value": "y"}, token, "")
+	assert.Equal(t, http.StatusNotFound, missing.Code)
+
+	server.promptsMu.Lock()
+	server.prompts["job-1"] = &pendingPrompt{
+		prompt: Prompt{ID: "current", Message: "Password", Secret: true},
+		answer: make(chan string, 1),
+	}
+	server.promptsMu.Unlock()
+
+	stale := performRequest(server.Handler(), http.MethodPost, "/api/v1/jobs/job-1/prompt",
+		map[string]string{"prompt_id": "old", "value": "y"}, token, "")
+	assert.Equal(t, http.StatusConflict, stale.Code)
+}
+
+func TestJobLogIsBounded(t *testing.T) {
+	server, _, _ := newTestServer(t, nil)
+	server.jobsMu.Lock()
+	server.jobs["job-1"] = &Job{ID: "job-1", State: "running"}
+	server.jobsMu.Unlock()
+
+	for i := 0; i < maxJobLogLines+50; i++ {
+		server.appendJobLog("job-1", fmt.Sprintf("line %d", i))
+	}
+
+	server.jobsMu.RLock()
+	logged := server.jobs["job-1"].Log
+	server.jobsMu.RUnlock()
+
+	require.Len(t, logged, maxJobLogLines)
+	assert.Equal(t, "line 50", logged[0], "oldest lines are dropped first")
+}
+
+// waitForJobState polls a job until it reaches the wanted state.
+func waitForJobState(t *testing.T, server *Server, token, jobID, wanted string) Job {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		response := performRequest(server.Handler(), http.MethodGet, "/api/v1/jobs/"+jobID, nil, token, "")
+		require.Equal(t, http.StatusOK, response.Code)
+		var job Job
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &job))
+		if job.State == wanted {
+			return job
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("job %s never reached state %s", jobID, wanted)
+	return Job{}
+}
+
+// waitForJobPrompt polls a job until it publishes a prompt.
+func waitForJobPrompt(t *testing.T, server *Server, token, jobID string) Job {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		response := performRequest(server.Handler(), http.MethodGet, "/api/v1/jobs/"+jobID, nil, token, "")
+		require.Equal(t, http.StatusOK, response.Code)
+		var job Job
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &job))
+		if job.Prompt != nil {
+			return job
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("job %s never asked for input", jobID)
+	return Job{}
 }

@@ -29,89 +29,40 @@ func ValidateIPs(fullCfg *config.Config) error {
 	return ValidateFlannelEndpoints(fullCfg)
 }
 
-// ValidateFlannelEndpoints checks that every host has an address Flannel can
-// safely use as its VXLAN endpoint.
+// ValidateFlannelEndpoints checks the host addresses that K3s may adopt as node
+// addresses.
 //
-// The requirement is not that the address belongs to the LAN subnet. Subnet
-// membership was only ever a proxy for the real property, and it rejects
-// legitimate topologies such as a routed /32 or a second subnet. What Flannel
-// actually needs is an address that:
-//
-//   - the node exclusively owns, so peers reach that node and no other;
-//   - does not float, so it cannot move to a different machine; and
-//   - is not an overlay address, so pod traffic is not encapsulated twice and
-//     does not depend on the overlay being up.
-//
-// The API VIP fails the second test: kube-vip moves it between control plane
-// nodes, so a peer sending pod traffic there follows the API server role rather
-// than the node. On the LAN a CGNAT address fails the third; when the tailnet is
-// the chosen substrate it is required instead, which is why the address is
-// resolved through the substrate rather than assuming the LAN rules.
-// See docs/network-planes.md.
+// The requirement is not that the address belongs to the LAN subnet: that
+// rejects legitimate topologies such as a routed /32, a second subnet, or a
+// Tailscale address. What matters is that each node address is exclusively the
+// node's own and is not the API VIP, which kube-vip moves between control
+// planes on its dedicated foundry-vip interface. Hostnames are resolved on the
+// node during VIP interface isolation and are not checked here.
 func ValidateFlannelEndpoints(fullCfg *config.Config) error {
 	if fullCfg == nil {
 		return fmt.Errorf("config is nil")
-	}
-
-	substrate, err := NewSubstrate(fullCfg.Cluster.NetworkSubstrate)
-	if err != nil {
-		return err
 	}
 
 	vip := fullCfg.Cluster.VIP
 	seen := make(map[string]string, len(fullCfg.Hosts))
 
 	for _, h := range fullCfg.Hosts {
-		// The substrate carries the address rules, including which of CGNAT or
-		// LAN is required, so they live in one place.
-		nodeIP, err := substrate.NodeAddress(h)
-		if err != nil {
-			// A host with no address at all is not necessarily a cluster
-			// member; only a stated-but-unusable address is an error here.
-			if h.Address == "" && h.NodeIP == "" && h.TailscaleAddress == "" {
-				continue
-			}
-			return fmt.Errorf("host %s: %w", h.Hostname, err)
-		}
-		if nodeIP == "" {
+		nodeIP := h.Address
+		if nodeIP == "" || net.ParseIP(nodeIP) == nil {
 			continue
 		}
-
-		if net.ParseIP(nodeIP) == nil {
-			return fmt.Errorf("invalid IP address for host %s: %s", h.Hostname, nodeIP)
-		}
 		if vip != "" && nodeIP == vip {
-			return fmt.Errorf("host %s node IP %s is the API VIP; Flannel's endpoint must be an address the node exclusively owns, not a floating address that moves between control plane nodes",
+			return fmt.Errorf("host %s address %s is the API VIP; the VIP must differ from every node address",
 				h.Hostname, nodeIP)
 		}
-		// An overlay address is disqualifying on the LAN and required on the
-		// tailnet, so this is the substrate's call rather than a flat rule.
-		if !substrate.IsTailscale() && isCGNAT(nodeIP) {
-			return fmt.Errorf("host %s node IP %s is in the Tailscale/CGNAT range 100.64.0.0/10; Flannel's endpoint must be a physical address, not an overlay one (set cluster.network_substrate: %q to use the tailnet deliberately)",
-				h.Hostname, nodeIP, SubstrateTailscale)
-		}
 		if other, dup := seen[nodeIP]; dup {
-			return fmt.Errorf("hosts %s and %s share node IP %s; each node's Flannel endpoint must be exclusively its own",
+			return fmt.Errorf("hosts %s and %s share address %s; each node address must be exclusively its own",
 				other, h.Hostname, nodeIP)
 		}
 		seen[nodeIP] = h.Hostname
 	}
 
 	return nil
-}
-
-// isCGNAT reports whether an address is in the RFC 6598 shared address space
-// (100.64.0.0/10) that Tailscale and other overlays use.
-func isCGNAT(addr string) bool {
-	ip := net.ParseIP(addr)
-	if ip == nil {
-		return false
-	}
-	_, cgnat, err := net.ParseCIDR("100.64.0.0/10")
-	if err != nil {
-		return false
-	}
-	return cgnat.Contains(ip)
 }
 
 // CheckReachability checks if the given IPs are reachable via ping

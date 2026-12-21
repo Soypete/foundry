@@ -42,7 +42,6 @@ func runStackValidate(ctx context.Context, cmd *cli.Command) error {
 		{"Configuration structure", validateConfigStructure},
 		{"Secret references syntax", validateSecretReferences},
 		{"Network configuration", validateNetworkConfig},
-		{"Network substrate", validateNetworkSubstrate},
 		{"DNS configuration", validateDNSConfig},
 		{"VIP configuration", validateVIPConfig},
 		{"Cluster configuration", validateClusterConfig},
@@ -176,21 +175,6 @@ func validateDNSConfig(cfg *config.Config) error {
 	return nil
 }
 
-// validateNetworkSubstrate checks that the configured substrate exists and that
-// every cluster host can serve as a node on it.
-func validateNetworkSubstrate(cfg *config.Config) error {
-	substrate, err := network.NewSubstrate(cfg.Cluster.NetworkSubstrate)
-	if err != nil {
-		return err
-	}
-	for _, h := range cfg.GetClusterHosts() {
-		if err := substrate.Validate(h, cfg.Cluster.VIP); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // validateVIPConfig validates VIP configuration
 func validateVIPConfig(cfg *config.Config) error {
 	if cfg.Network == nil {
@@ -200,12 +184,9 @@ func validateVIPConfig(cfg *config.Config) error {
 	// VIP is already validated in Network.Validate() and validateK8sVIPUniqueness()
 	// but we can add additional checks here
 
-	// A VIP is a floating address kube-vip moves between control plane nodes, so
-	// it is only required when there is more than one of them. A single control
-	// plane needs none: see config.VIPEnabled.
-	if cfg.Cluster.VIP == "" && len(cfg.GetClusterControlPlaneHosts()) > 1 {
-		return fmt.Errorf("cluster.vip is required for a multi-control-plane cluster: %d control plane hosts need a floating API endpoint",
-			len(cfg.GetClusterControlPlaneHosts()))
+	// Ensure VIP is set
+	if cfg.Cluster.VIP == "" {
+		return fmt.Errorf("cluster.vip is required")
 	}
 
 	return nil
@@ -240,6 +221,7 @@ func validateComponentDependencies(cfg *config.Config) error {
 		"dns",
 		"zot",
 		"k3s",
+		"gateway-api",
 		"contour",
 		"cert-manager",
 	}
@@ -278,30 +260,14 @@ func collectConfigWarnings(cfg *config.Config) []string {
 	var warnings []string
 	warnings = append(warnings, warnMissingControlPlaneTailscaleAddress(cfg)...)
 	warnings = append(warnings, warnMissingTailscaleCredentials(cfg)...)
-	warnings = append(warnings, warnUndeployedVIP(cfg)...)
 	return warnings
-}
-
-// warnUndeployedVIP reports a cluster.vip that Foundry will not deploy because
-// the cluster has a single control plane host.
-func warnUndeployedVIP(cfg *config.Config) []string {
-	if cfg == nil || cfg.Cluster.VIP == "" || cfg.VIPEnabled() {
-		return nil
-	}
-	return []string{fmt.Sprintf(
-		"cluster.vip %s is set but this cluster has one control plane host. Foundry will not "+
-			"deploy kube-vip for it: a single-node VIP adds no failover, and it can be selected "+
-			"as the Flannel VXLAN endpoint. Remove cluster.vip, or add a second "+
-			"cluster-control-plane host. It is still added to the API certificate SANs.",
-		cfg.Cluster.VIP)}
 }
 
 // warnMissingControlPlaneTailscaleAddress flags control plane hosts with no
 // tailscale_address.
 //
-// Without one, the generated kubeconfig falls back to the API VIP, which is
-// internal to the cluster data plane — so remote kubectl works only from the
-// LAN. The address is also what gets added to the API certificate SANs, so it
+// Without one, the generated kubeconfig falls back to the API VIP, which off
+// the LAN needs a tailnet route to the active VIP holder. The address is also what gets added to the API certificate SANs, so it
 // must be set before provisioning for remote access to work at all.
 func warnMissingControlPlaneTailscaleAddress(cfg *config.Config) []string {
 	cpHosts := cfg.GetClusterControlPlaneHosts()
@@ -321,7 +287,7 @@ func warnMissingControlPlaneTailscaleAddress(cfg *config.Config) []string {
 
 	return []string{fmt.Sprintf(
 		"Control plane host(s) %s have no tailscale_address. Remote kubectl will use "+
-			"the API VIP %q, which is only reachable from the cluster LAN. Set "+
+			"the API VIP %q, which off the LAN needs a tailnet route to the active VIP holder. Set "+
 			"tailscale_address on each control plane host, then run "+
 			"'foundry component install k3s' to update the kubeconfig endpoint.",
 		strings.Join(missing, ", "), cfg.Cluster.VIP)}

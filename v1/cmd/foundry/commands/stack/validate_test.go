@@ -21,7 +21,8 @@ func setupValidateTestRegistry(t *testing.T) {
 	component.DefaultRegistry.Register(&mockComponent{name: "dns", dependencies: []string{"openbao"}})
 	component.DefaultRegistry.Register(&mockComponent{name: "zot", dependencies: []string{"dns", "openbao"}})
 	component.DefaultRegistry.Register(&mockComponent{name: "k3s", dependencies: []string{"openbao", "dns", "zot"}})
-	component.DefaultRegistry.Register(&mockComponent{name: "contour", dependencies: []string{"k3s"}})
+	component.DefaultRegistry.Register(&mockComponent{name: "gateway-api", dependencies: []string{"k3s"}})
+	component.DefaultRegistry.Register(&mockComponent{name: "contour", dependencies: []string{"k3s", "gateway-api"}})
 	// Must match certmanager.Component.Name(); a mock under a different name
 	// would let validateComponentDependencies pass here while failing against
 	// the real registry.
@@ -465,28 +466,17 @@ func TestValidateVIPConfig(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			// One control plane host needs no VIP: a floating address with
-			// nothing to float between provides no failover.
-			name: "missing VIP is allowed for a single control plane",
+			// The VIP is required even for a single control plane: kube-vip
+			// always serves the API on the foundry-vip interface.
+			name: "missing VIP is rejected for a single control plane",
 			cfg: &config.Config{
 				Network: &config.NetworkConfig{},
 				Hosts: []*host.Host{
 					{Hostname: "blue1", Address: "192.168.1.185", Roles: []string{host.RoleClusterControlPlane}},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "missing VIP is rejected for multiple control planes",
-			cfg: &config.Config{
-				Network: &config.NetworkConfig{},
-				Hosts: []*host.Host{
-					{Hostname: "blue1", Address: "192.168.1.185", Roles: []string{host.RoleClusterControlPlane}},
-					{Hostname: "blue2", Address: "192.168.1.97", Roles: []string{host.RoleClusterControlPlane}},
 				},
 			},
 			wantErr: true,
-			errMsg:  "cluster.vip is required for a multi-control-plane cluster",
+			errMsg:  "cluster.vip is required",
 		},
 		{
 			name: "nil network config",
@@ -921,52 +911,6 @@ func TestValidateTailscaleConfig(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestValidateNetworkSubstrate(t *testing.T) {
-	lanHost := func(name, addr string) *host.Host {
-		return &host.Host{Hostname: name, Address: addr, NodeIP: addr, Roles: []string{host.RoleClusterControlPlane}}
-	}
-	tsHost := func(name, addr, ts string) *host.Host {
-		return &host.Host{Hostname: name, Address: addr, TailscaleAddress: ts, Roles: []string{host.RoleClusterControlPlane}}
-	}
-
-	t.Run("an absent substrate validates as the LAN", func(t *testing.T) {
-		cfg := &config.Config{Hosts: []*host.Host{lanHost("blue1", "192.168.1.185")}}
-		require.NoError(t, validateNetworkSubstrate(cfg))
-	})
-
-	t.Run("an unknown substrate is rejected", func(t *testing.T) {
-		cfg := &config.Config{Cluster: config.ClusterConfig{NetworkSubstrate: "wireguard"}}
-		err := validateNetworkSubstrate(cfg)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "wireguard")
-	})
-
-	t.Run("tailscale mode accepts hosts with tailnet addresses", func(t *testing.T) {
-		cfg := &config.Config{
-			Cluster: config.ClusterConfig{NetworkSubstrate: "tailscale"},
-			Hosts: []*host.Host{
-				tsHost("blue1", "192.168.1.185", "100.81.89.62"),
-				tsHost("blue2", "192.168.1.97", "100.125.196.1"),
-			},
-		}
-		require.NoError(t, validateNetworkSubstrate(cfg))
-	})
-
-	t.Run("tailscale mode names a host missing its tailnet address", func(t *testing.T) {
-		cfg := &config.Config{
-			Cluster: config.ClusterConfig{NetworkSubstrate: "tailscale"},
-			Hosts: []*host.Host{
-				tsHost("blue1", "192.168.1.185", "100.81.89.62"),
-				lanHost("refurb", "192.168.1.253"),
-			},
-		}
-		err := validateNetworkSubstrate(cfg)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "refurb")
-		assert.Contains(t, err.Error(), "tailscale_address")
-	})
 }
 
 // TestValidateDNSConfigRespectsEnabled covers a validator that demanded zones

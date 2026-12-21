@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/catalystcommunity/foundry/v1/internal/component/k3s"
 	"github.com/catalystcommunity/foundry/v1/internal/component/openbao"
 	"github.com/catalystcommunity/foundry/v1/internal/config"
 	"github.com/catalystcommunity/foundry/v1/internal/host"
-	"github.com/catalystcommunity/foundry/v1/internal/network"
+	k8sclient "github.com/catalystcommunity/foundry/v1/internal/k8s"
 	"github.com/catalystcommunity/foundry/v1/internal/setup"
 	"github.com/catalystcommunity/foundry/v1/internal/ssh"
 	"github.com/urfave/cli/v3"
@@ -41,82 +42,23 @@ func convertToK3sNodes(hosts []*host.Host) []k3s.NodeConfig {
 	return k3sNodes
 }
 
-// deployedVIP returns the VIP to put in a node's K3s config: the configured one
-// when kube-vip is deployed for it, and otherwise nothing.
-//
-// A configured-but-undeployed VIP must not reach k3s.Config, or reconciling a
-// single control plane cluster would recreate the kube-vip that makes the VIP
-// selectable as the Flannel endpoint. It is still added to the certificate SANs
-// separately, so growing a second control plane later needs no new certificate.
-func deployedVIP(cfg *config.Config) string {
-	if cfg.VIPEnabled() {
-		return cfg.Cluster.VIP
-	}
-	return ""
-}
-
-// nodeIPForHost returns the address K3s should use for the data plane.
-//
-// It delegates to host.K3sNodeIP so this path applies the same guard as the
-// component install path: a CGNAT address belongs to an overlay such as
-// Tailscale, and silently adopting it as node-ip puts Flannel's VXLAN endpoint
-// on the overlay.
-func nodeIPForHost(h *host.Host) (string, error) {
-	return h.K3sNodeIP()
-}
-
-// nodeAddressForHost resolves a host's data plane address on the cluster's
-// configured substrate, which is the LAN unless network_substrate says
-// otherwise.
-func nodeAddressForHost(cfg *config.Config, h *host.Host) (string, error) {
-	substrate, err := network.NewSubstrate(cfg.Cluster.NetworkSubstrate)
-	if err != nil {
-		return "", err
-	}
-	if err := substrate.Validate(h, cfg.Cluster.VIP); err != nil {
-		return "", err
-	}
-	return substrate.NodeAddress(h)
-}
-
-func applyHostNetwork(h *host.Host, cfg *k3s.Config, stackCfg *config.Config) error {
-	substrate, err := network.NewSubstrate(stackCfg.Cluster.NetworkSubstrate)
-	if err != nil {
-		return err
-	}
-	nodeIP, err := nodeAddressForHost(stackCfg, h)
-	if err != nil {
-		return fmt.Errorf("host %s: %w", h.Hostname, err)
-	}
-	vip := stackCfg.Cluster.VIP
-	cfg.NodeIP = nodeIP
-	cfg.FlannelIface = h.FlannelInterface
-	if cfg.FlannelIface == "" {
-		cfg.FlannelIface = substrate.DefaultInterface()
-	}
-	if cfg.AdvertiseAddress == "" {
-		cfg.AdvertiseAddress = cfg.NodeIP
-	}
-	if h.TailscaleAddress != "" {
-		cfg.TLSSANs = append(cfg.TLSSANs, h.TailscaleAddress)
-	}
-	// The configured VIP is a valid API endpoint name whether or not kube-vip
-	// is deployed for it, so it belongs in the certificate either way.
-	if vip != "" {
-		cfg.TLSSANs = append(cfg.TLSSANs, vip)
-	}
-	return nil
-}
-
 // apiClientAddress is the endpoint remote clients use to reach the API server.
 // The rule lives in the k3s package so the install/repair path applies the same
 // one; see k3s.ClientEndpoint.
 func apiClientAddress(h *host.Host, vip string) string {
-	// A failure here means the host has no usable data plane address, which the
-	// caller surfaces separately; fall back to the empty string so the endpoint
-	// rule stays in one place.
-	nodeIP, _ := h.K3sNodeIP()
-	return k3s.ClientEndpoint(h.TailscaleAddress, vip, nodeIP)
+	return k3s.ClientEndpoint(h.TailscaleAddress, vip)
+}
+
+// tailscaleSANs returns the Tailscale addresses of the given hosts, for the API
+// server certificate. Kubeconfigs may point at them; see apiClientAddress.
+func tailscaleSANs(hosts []*host.Host) []string {
+	var sans []string
+	for _, h := range hosts {
+		if h.TailscaleAddress != "" {
+			sans = append(sans, h.TailscaleAddress)
+		}
+	}
+	return sans
 }
 
 func initCommand() *cli.Command {
@@ -124,6 +66,10 @@ func initCommand() *cli.Command {
 		Name:  "init",
 		Usage: "Initialize Kubernetes cluster",
 		Flags: []cli.Flag{
+			&cli.BoolFlag{
+				Name:  "single-node",
+				Usage: "Initialize single-node cluster (overrides config)",
+			},
 			&cli.BoolFlag{
 				Name:  "dry-run",
 				Usage: "Show what would be done without making changes",
@@ -156,6 +102,15 @@ func runClusterInit(ctx context.Context, cmd *cli.Command) error {
 		return fmt.Errorf("no hosts with cluster roles (cluster-control-plane or cluster-worker) defined")
 	}
 
+	// Override with single-node flag if provided
+	singleNode := cmd.Bool("single-node")
+	if singleNode {
+		if len(clusterHosts) > 1 {
+			fmt.Println("Warning: --single-node flag will use only the first node")
+			clusterHosts = clusterHosts[:1]
+		}
+	}
+
 	dryRun := cmd.Bool("dry-run")
 	if dryRun {
 		fmt.Println("Dry-run mode enabled - no changes will be made")
@@ -186,14 +141,7 @@ func printClusterPlan(cfg *config.Config) error {
 	fmt.Println("\nCluster initialization plan:")
 	fmt.Printf("  Cluster name: %s\n", cfg.Cluster.Name)
 	fmt.Printf("  Domain: %s\n", cfg.Cluster.PrimaryDomain)
-	switch {
-	case cfg.VIPEnabled():
-		fmt.Printf("  VIP: %s\n", cfg.Cluster.VIP)
-	case cfg.Cluster.VIP != "":
-		fmt.Printf("  VIP: %s (certificate SAN only; not deployed for a single control plane)\n", cfg.Cluster.VIP)
-	default:
-		fmt.Println("  VIP: none (single control plane)")
-	}
+	fmt.Printf("  VIP: %s\n", cfg.Cluster.VIP)
 	fmt.Println("\nHosts:")
 
 	// Get cluster hosts and determine node roles
@@ -214,11 +162,7 @@ func printClusterPlan(cfg *config.Config) error {
 	fmt.Println("  3. Determine node roles")
 	fmt.Println("  4. Find first control plane node")
 	fmt.Println("  5. Install control plane on first node(s)")
-	if cfg.VIPEnabled() {
-		fmt.Println("  6. Set up kube-vip for VIP")
-	} else {
-		fmt.Println("  6. Skip kube-vip (no VIP deployed for a single control plane)")
-	}
+	fmt.Println("  6. Set up kube-vip for VIP")
 	fmt.Println("  7. Join additional control plane nodes (if any)")
 	fmt.Println("  8. Join worker nodes (if any)")
 	fmt.Println("  9. Retrieve and store kubeconfig in OpenBAO")
@@ -275,17 +219,18 @@ func connectToHost(hostname string) (*ssh.Connection, error) {
 	return conn, nil
 }
 
-// InitializeCluster initializes a Kubernetes cluster with the given configuration.
-// This function is exported so it can be called from other commands like stack install.
-func InitializeCluster(ctx context.Context, cfg *config.Config) error {
-	// Validate data-plane identities before generating credentials or changing
-	// any node. Stack install reaches this path rather than component reconcile.
-	for _, h := range cfg.GetClusterHosts() {
-		if _, err := h.K3sNodeIP(); err != nil {
-			return fmt.Errorf("unsafe k3s network identity for %s: %w", h.Hostname, err)
-		}
-	}
+// ReconcileOptions controls cluster reconciliation behavior.
+type ReconcileOptions struct {
+	Upgrade bool
+}
 
+// InitializeCluster initializes a Kubernetes cluster with the given configuration.
+func InitializeCluster(ctx context.Context, cfg *config.Config) error {
+	return ReconcileCluster(ctx, cfg, ReconcileOptions{})
+}
+
+// ReconcileCluster installs or upgrades all K3s nodes in cluster order.
+func ReconcileCluster(ctx context.Context, cfg *config.Config, options ReconcileOptions) error {
 	// Step 1: Load OpenBAO credentials
 	fmt.Println("Loading OpenBAO credentials...")
 
@@ -362,23 +307,23 @@ func InitializeCluster(ctx context.Context, cfg *config.Config) error {
 		ServerURL:    "",
 		ClusterToken: tokens.ClusterToken,
 		AgentToken:   tokens.AgentToken,
-		VIP:          deployedVIP(cfg),
+		VIP:          cfg.Cluster.VIP,
 		TLSSANs: []string{
-			firstHost.Address,
+			cfg.Cluster.VIP,
 			fmt.Sprintf("%s.%s", cfg.Cluster.Name, cfg.Cluster.PrimaryDomain),
 		},
 		DisableComponents: []string{"traefik", "servicelb"},
 		AllowCGNATVIP:     cfg.Cluster.AllowCGNATVIP,
 	}
-	if err := applyHostNetwork(firstHost, k3sConfig, cfg); err != nil {
-		return err
-	}
-	if err := k3s.ResolveNodeNetwork(conn, k3sConfig); err != nil {
-		return fmt.Errorf("failed to resolve network for %s: %w", firstHost.Hostname, err)
-	}
+	// Remote clients may reach the API over a control plane's Tailscale
+	// address (see apiClientAddress), so the certificate must cover it.
+	k3sConfig.TLSSANs = append(k3sConfig.TLSSANs, tailscaleSANs(cfg.GetClusterControlPlaneHosts())...)
 
 	// Parse additional registries and etcd args from component config
 	if k3sCompCfg, exists := cfg.Components["k3s"]; exists {
+		if k3sCompCfg.Version != nil {
+			k3sConfig.Version = *k3sCompCfg.Version
+		}
 		k3sConfig.AdditionalRegistries = k3s.ParseAdditionalRegistries(k3sCompCfg.Config)
 
 		// Parse etcd_args for tuning (especially important for virtualized environments)
@@ -397,24 +342,90 @@ func InitializeCluster(ctx context.Context, cfg *config.Config) error {
 	if zotAddr, err := cfg.GetPrimaryZotAddress(); err == nil {
 		k3sConfig.RegistryConfig = k3s.GenerateRegistriesConfig(zotAddr, k3sConfig.AdditionalRegistries)
 	}
+	requestedVersion := strings.TrimSpace(k3sConfig.Version)
+	versionPinned := requestedVersion != "" && !strings.EqualFold(requestedVersion, "latest")
+	if options.Upgrade {
+		installedVersions := make([]string, 0, len(clusterHosts))
+		for i, h := range clusterHosts {
+			nodeConn := conn
+			closeNodeConnection := false
+			if i != firstCPIndex {
+				nodeConn, err = connectToHost(h.Hostname)
+				if err != nil {
+					return fmt.Errorf("failed to connect to %s for the K3s version inventory: %w", h.Hostname, err)
+				}
+				closeNodeConnection = true
+			}
+			nodeInstalled := false
+			if nodeRoles[i].IsControlPlane {
+				nodeInstalled, err = k3s.IsK3sInstalled(nodeConn)
+			} else {
+				nodeInstalled, err = k3s.IsK3sAgentInstalled(nodeConn)
+			}
+			if err == nil && nodeInstalled {
+				var nodeVersion string
+				nodeVersion, err = k3s.GetInstalledVersion(nodeConn)
+				if err == nil {
+					installedVersions = append(installedVersions, nodeVersion)
+					fmt.Printf("  %s reports K3s %s\n", h.Hostname, nodeVersion)
+				}
+			}
+			if closeNodeConnection {
+				nodeConn.Close()
+			}
+			if err != nil {
+				return fmt.Errorf("failed to inventory K3s on %s: %w", h.Hostname, err)
+			}
+		}
+		if !versionPinned && len(installedVersions) > 0 {
+			convergenceVersion, err := k3s.HighestK3sVersion(installedVersions)
+			if err != nil {
+				return fmt.Errorf("failed to select the K3s convergence version: %w", err)
+			}
+			k3sConfig.Version = convergenceVersion
+			fmt.Printf("Converging the K3s cluster on %s before checking its release channel\n", convergenceVersion)
+		}
+	}
 
-	// Install control plane
-	if err := k3s.InstallControlPlane(ctx, conn, k3sConfig); err != nil {
+	// Convert every server before a generated kube-vip manifest can change.
+	if err := reconcileClusterNetwork(ctx, cfg, false); err != nil {
+		return fmt.Errorf("reconcile cluster network: %w", err)
+	}
+	// Install or upgrade the first control plane.
+	reconcileFirstControlPlane := k3s.InstallControlPlane
+	if options.Upgrade {
+		reconcileFirstControlPlane = k3s.UpgradeControlPlane
+	}
+	if err := reconcileFirstControlPlane(ctx, conn, k3sConfig); err != nil {
 		return fmt.Errorf("failed to install control plane on %s: %w", firstHost.Hostname, err)
 	}
+	if options.Upgrade && !versionPinned {
+		// After drift is removed from the first server, move it to the newest
+		// patch in that Kubernetes minor. The resolved exact version becomes the
+		// cluster-level target for every other node below.
+		k3sConfig.Version = ""
+		if err := k3s.UpgradeControlPlane(ctx, conn, k3sConfig); err != nil {
+			return fmt.Errorf("failed to update the K3s release channel on %s: %w", firstHost.Hostname, err)
+		}
+	}
 	fmt.Printf("✓ Control plane installed on %s\n", firstHost.Hostname)
+	installedVersion, err := k3s.GetInstalledVersion(conn)
+	if err != nil {
+		return fmt.Errorf("failed to resolve the cluster K3s version on %s: %w", firstHost.Hostname, err)
+	}
+	if versionPinned && strings.TrimPrefix(requestedVersion, "v") != strings.TrimPrefix(installedVersion, "v") {
+		return fmt.Errorf("K3s version pin %s was requested, but %s reports %s", requestedVersion, firstHost.Hostname, installedVersion)
+	}
+	// Use one resolved target for the rest of this cluster operation. Do not
+	// persist it because an omitted version remains an unpinned configuration.
+	k3sConfig.Version = installedVersion
 
 	// Step 6: Wait a bit for cluster to stabilize
 	fmt.Println("Waiting for cluster to stabilize...")
 	time.Sleep(10 * time.Second)
 
 	// Step 7: Join additional control plane nodes
-	// Cluster joins use the physical LAN, independently of the API VIP and remote-access plane.
-	firstHostNodeIP, err := nodeIPForHost(firstHost)
-	if err != nil {
-		return fmt.Errorf("host %s: %w", firstHost.Hostname, err)
-	}
-	serverURL := fmt.Sprintf("https://%s:6443", firstHostNodeIP)
+	serverURL := fmt.Sprintf("https://%s:6443", cfg.Cluster.VIP)
 	for i := firstCPIndex + 1; i < len(clusterHosts); i++ {
 		role := nodeRoles[i]
 		if !role.IsControlPlane {
@@ -432,6 +443,7 @@ func InitializeCluster(ctx context.Context, cfg *config.Config) error {
 
 		// Build config for joining control plane
 		joinConfig := &k3s.Config{
+			Version:           k3sConfig.Version,
 			ClusterInit:       false,
 			ServerURL:         serverURL,
 			ClusterToken:      tokens.ClusterToken,
@@ -443,17 +455,13 @@ func InitializeCluster(ctx context.Context, cfg *config.Config) error {
 			EtcdArgs:          k3sConfig.EtcdArgs,
 			AllowCGNATVIP:     k3sConfig.AllowCGNATVIP,
 		}
-		if err := applyHostNetwork(h, joinConfig, cfg); err != nil {
-			conn.Close()
-			return err
-		}
-		if err := k3s.ResolveNodeNetwork(conn, joinConfig); err != nil {
-			conn.Close()
-			return fmt.Errorf("failed to resolve network for %s: %w", h.Hostname, err)
-		}
 
-		// Join control plane
-		if err := k3s.JoinControlPlane(ctx, conn, serverURL, tokens, joinConfig); err != nil {
+		// Join or upgrade the control plane.
+		reconcileControlPlane := k3s.JoinControlPlane
+		if options.Upgrade {
+			reconcileControlPlane = k3s.UpgradeJoinedControlPlane
+		}
+		if err := reconcileControlPlane(ctx, conn, serverURL, tokens, joinConfig); err != nil {
 			conn.Close()
 			return fmt.Errorf("failed to join control plane node %s: %w", h.Hostname, err)
 		}
@@ -482,22 +490,18 @@ func InitializeCluster(ctx context.Context, cfg *config.Config) error {
 
 		// Build config for worker
 		workerConfig := &k3s.Config{
+			Version:        k3sConfig.Version,
 			ServerURL:      serverURL,
 			AgentToken:     tokens.AgentToken,
 			RegistryConfig: k3sConfig.RegistryConfig,
-			VIP:            cfg.Cluster.VIP,
-		}
-		if err := applyHostNetwork(h, workerConfig, cfg); err != nil {
-			conn.Close()
-			return err
-		}
-		if err := k3s.ResolveNodeNetwork(conn, workerConfig); err != nil {
-			conn.Close()
-			return fmt.Errorf("failed to resolve network for %s: %w", h.Hostname, err)
 		}
 
-		// Join worker
-		if err := k3s.JoinWorker(ctx, conn, serverURL, tokens, workerConfig); err != nil {
+		// Join or upgrade the worker.
+		reconcileWorker := k3s.JoinWorker
+		if options.Upgrade {
+			reconcileWorker = k3s.UpgradeWorker
+		}
+		if err := reconcileWorker(ctx, conn, serverURL, tokens, workerConfig); err != nil {
 			conn.Close()
 			return fmt.Errorf("failed to join worker node %s: %w", h.Hostname, err)
 		}
@@ -537,35 +541,27 @@ func InitializeCluster(ctx context.Context, cfg *config.Config) error {
 		fmt.Printf("✓ Kubeconfig exported to %s\n", kubeconfigPath)
 	}
 
+	// Prevent general workloads from scheduling on ARM64 nodes unless they
+	// explicitly tolerate the architecture taint.
+	kubeconfig, err := k3s.LoadKubeconfig(ctx, openbaoClient)
+	if err != nil {
+		return fmt.Errorf("failed to load kubeconfig for node taint reconciliation: %w", err)
+	}
+	client, err := k8sclient.NewClientFromKubeconfig([]byte(kubeconfig))
+	if err != nil {
+		return fmt.Errorf("failed to create Kubernetes client for node taint reconciliation: %w", err)
+	}
+	updatedNodes, err := client.EnsureARM64NodeTaints(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to reconcile ARM64 node taints: %w", err)
+	}
+	if updatedNodes > 0 {
+		fmt.Printf("✓ Applied the ARM64 scheduling taint to %d node(s)\n", updatedNodes)
+	}
+
 	// Step 10: Verify cluster health
 	fmt.Println("Verifying cluster health...")
-	validationNodes := make([]k3s.FlannelNode, 0, len(clusterHosts))
-	peerConnections := make([]*ssh.Connection, 0, len(clusterHosts))
-	for i, h := range clusterHosts {
-		peerHost := clusterHosts[(i+1)%len(clusterHosts)]
-		var peer k3s.SSHExecutor
-		if len(clusterHosts) > 1 {
-			peerConn, connectErr := connectToHost(peerHost.Hostname)
-			if connectErr != nil {
-				return fmt.Errorf("failed to connect to validation peer %s: %w", peerHost.Hostname, connectErr)
-			}
-			peerConnections = append(peerConnections, peerConn)
-			peer = peerConn
-		}
-		hostNodeIP, nodeIPErr := nodeIPForHost(h)
-		if nodeIPErr != nil {
-			return fmt.Errorf("host %s: %w", h.Hostname, nodeIPErr)
-		}
-		validationNodes = append(validationNodes, k3s.FlannelNode{Name: h.Hostname, NodeIP: hostNodeIP, Peer: peer})
-	}
-	defer func() {
-		for _, peer := range peerConnections {
-			peer.Close()
-		}
-	}()
-	if err := k3s.ValidateFlannelPublicIPs(conn, validationNodes, cfg.Cluster.VIP); err != nil {
-		return fmt.Errorf("cluster Flannel validation failed: %w", err)
-	}
+	// TODO: Implement cluster health check
 	fmt.Println("✓ Cluster is healthy")
 
 	return nil

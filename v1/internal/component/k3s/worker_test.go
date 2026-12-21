@@ -18,6 +18,10 @@ type mockWorkerExecutor struct {
 }
 
 func (m *mockWorkerExecutor) Exec(command string) (*ssh.ExecResult, error) {
+	// Default: the memory cgroup preflight passes (host has the controller)
+	if strings.Contains(command, "cgroup.controllers") {
+		return &ssh.ExecResult{Stdout: "ok", ExitCode: 0}, nil
+	}
 	if m.execFunc != nil {
 		return m.execFunc(command)
 	}
@@ -273,6 +277,36 @@ func TestJoinWorker(t *testing.T) {
 	}
 }
 
+func TestUpgradeWorkerRunsEveryMinorInOrder(t *testing.T) {
+	var installers []string
+	executor := &mockWorkerExecutor{execFunc: func(command string) (*ssh.ExecResult, error) {
+		switch {
+		case strings.Contains(command, "systemctl is-active k3s-agent"):
+			return &ssh.ExecResult{Stdout: "active", ExitCode: 0}, nil
+		case command == "k3s --version":
+			return &ssh.ExecResult{Stdout: "k3s version v1.34.3+k3s1", ExitCode: 0}, nil
+		case strings.Contains(command, "curl -sfL https://get.k3s.io"):
+			installers = append(installers, command)
+			return &ssh.ExecResult{ExitCode: 0}, nil
+		default:
+			return &ssh.ExecResult{ExitCode: 0}, nil
+		}
+	}}
+
+	err := UpgradeWorker(
+		context.Background(),
+		executor,
+		"https://192.168.1.100:6443",
+		&Tokens{AgentToken: "test-agent-token"},
+		&Config{Version: "v1.36.3+k3s1"},
+	)
+
+	require.NoError(t, err)
+	require.Len(t, installers, 2)
+	assert.Contains(t, installers[0], "INSTALL_K3S_CHANNEL=v1.35")
+	assert.Contains(t, installers[1], "INSTALL_K3S_VERSION=v1.36.3+k3s1")
+}
+
 func TestGenerateK3sAgentInstallCommand(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -302,6 +336,16 @@ func TestGenerateK3sAgentInstallCommand(t *testing.T) {
 	}
 }
 
+func TestGenerateK3sAgentInstallCommandWithVersionPin(t *testing.T) {
+	command := generateK3sAgentInstallCommandForVersion(
+		"https://192.168.1.100:6443",
+		"agent-token",
+		"v1.34.3+k3s1",
+	)
+
+	assert.Contains(t, command, "INSTALL_K3S_VERSION=v1.34.3+k3s1")
+}
+
 func TestWaitForK3sAgentReady(t *testing.T) {
 	// Use fast retry config for tests
 	fastRetryCfg := RetryConfig{
@@ -326,17 +370,46 @@ func TestWaitForK3sAgentReady(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name: "agent becomes ready via status check",
+			name: "agent becomes ready after a few attempts",
+			exec: func() func(command string) (*ssh.ExecResult, error) {
+				attempts := 0
+				return func(command string) (*ssh.ExecResult, error) {
+					if strings.Contains(command, "systemctl is-active k3s-agent") {
+						attempts++
+						if attempts < 3 {
+							return &ssh.ExecResult{Stdout: "activating", ExitCode: 3}, nil
+						}
+						return &ssh.ExecResult{Stdout: "active", ExitCode: 0}, nil
+					}
+					return &ssh.ExecResult{ExitCode: 0}, nil
+				}
+			}(),
+			expectError: false,
+		},
+		{
+			name: "agent never becomes ready reports the host logs",
 			exec: func(command string) (*ssh.ExecResult, error) {
 				if strings.Contains(command, "systemctl is-active k3s-agent") {
-					return &ssh.ExecResult{Stdout: "inactive", ExitCode: 3}, nil
+					return &ssh.ExecResult{Stdout: "activating", ExitCode: 3}, nil
 				}
-				if strings.Contains(command, "systemctl status k3s-agent") {
-					return &ssh.ExecResult{Stdout: "Active: active (running)", ExitCode: 0}, nil
+				if strings.Contains(command, "journalctl") {
+					return &ssh.ExecResult{Stdout: `level=fatal msg="Error: failed to find memory cgroup (v2)"`, ExitCode: 0}, nil
 				}
 				return &ssh.ExecResult{ExitCode: 0}, nil
 			},
-			expectError: false,
+			expectError:   true,
+			errorContains: "memory cgroup controller",
+		},
+		{
+			name: "unreachable host reports that it stayed unreachable",
+			exec: func(command string) (*ssh.ExecResult, error) {
+				if strings.Contains(command, "systemctl is-active k3s-agent") {
+					return nil, fmt.Errorf("failed to create session: connection lost")
+				}
+				return &ssh.ExecResult{ExitCode: 0}, nil
+			},
+			expectError:   true,
+			errorContains: "stayed unreachable",
 		},
 	}
 

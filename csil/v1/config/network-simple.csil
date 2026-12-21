@@ -49,10 +49,7 @@ ClusterConfig = {
     ? domain: text,
     primary_domain: text @go_name("PrimaryDomain"),
     vip: text @go_name("VIP"),
-    ? allow_cgnat_vip: bool @go_name("AllowCGNATVIP"),
-    ; Which network carries Flannel's VXLAN endpoints: "lan" (default) or
-    ; "tailscale". Empty behaves as "lan".
-    ? network_substrate: text @go_name("NetworkSubstrate")
+    ? allow_cgnat_vip: bool @go_name("AllowCGNATVIP")
 }
 
 ; Map of component names to their configurations
@@ -65,6 +62,7 @@ ComponentMap = {* text => ComponentConfig}
 ; The Go type uses yaml:",inline" to flatten config into the parent object
 ComponentConfig = {
     ? version: text,
+    ? allow_upgrades: bool @go_name("AllowUpgrades"),
     ? hosts: [* text],
     config: {* text => any}
 }
@@ -113,6 +111,13 @@ TrueNASConfig = {
     api_key: text @go_name("APIKey")
 }
 
+; State selection for one Foundry-provided Kyverno policy
+PolicyConfig = {
+    name: text,
+    state: text,
+    ? manifest: text
+}
+
 ; Main stack configuration loaded from YAML
 ; Note: External types use @go_type to reference their package types
 Config = {
@@ -123,6 +128,7 @@ Config = {
     ? observability: ObsConfig,
     ? storage: StorageConfig,
     ? management: ManagementConfig,
+    ? policies: [* PolicyConfig],
     hosts: [* any] .size(1..) @go_type("[]*host.Host") @go_name("Hosts"),
     setup_state: any @go_type("*setup.SetupState") @go_name("SetupState")
 }

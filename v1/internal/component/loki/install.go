@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/catalystcommunity/foundry/v1/internal/component/gatewayroute"
 	"github.com/catalystcommunity/foundry/v1/internal/helm"
 )
 
@@ -38,6 +39,10 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 
 	// Build Helm values
 	values := buildHelmValues(cfg)
+	serviceMonitorAvailable := serviceMonitorCRDAvailable(ctx, k8sClient)
+	if !serviceMonitorAvailable {
+		values["monitoring"].(map[string]interface{})["serviceMonitor"].(map[string]interface{})["enabled"] = false
+	}
 
 	// Check if release already exists
 	var releaseExists bool
@@ -100,14 +105,14 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 
 	// Install Promtail if enabled
 	if cfg.PromtailEnabled {
-		return installPromtail(ctx, helmClient, k8sClient, cfg)
+		return installPromtail(ctx, helmClient, k8sClient, cfg, serviceMonitorAvailable)
 	}
 
 	return nil
 }
 
 // installPromtail installs Promtail for log collection
-func installPromtail(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cfg *Config) error {
+func installPromtail(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cfg *Config, serviceMonitorAvailable bool) error {
 	fmt.Println("  Installing Promtail...")
 
 	// Check if promtail release already exists
@@ -134,6 +139,9 @@ func installPromtail(ctx context.Context, helmClient HelmClient, k8sClient K8sCl
 
 	// Build Promtail values
 	promtailValues := buildPromtailValues(cfg)
+	if !serviceMonitorAvailable {
+		promtailValues["serviceMonitor"].(map[string]interface{})["enabled"] = false
+	}
 
 	// Install Promtail
 	if err := helmClient.Install(ctx, helm.InstallOptions{
@@ -151,6 +159,18 @@ func installPromtail(ctx context.Context, helmClient HelmClient, k8sClient K8sCl
 
 	fmt.Println("  Promtail installed successfully")
 	return nil
+}
+
+func serviceMonitorCRDAvailable(ctx context.Context, k8sClient K8sClient) bool {
+	if k8sClient == nil {
+		return false
+	}
+	exists, err := k8sClient.ServiceMonitorCRDExists(ctx)
+	if err != nil {
+		fmt.Printf("  Warning: could not check for the ServiceMonitor CRD: %v\n", err)
+		return false
+	}
+	return exists
 }
 
 // buildHelmValues constructs Helm values for Loki installation
@@ -255,34 +275,30 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 	values["gateway"] = map[string]interface{}{
 		"enabled":  true,
 		"replicas": 1,
+		"ingress": map[string]interface{}{
+			"enabled": false,
+		},
 	}
 
-	// Ingress configuration
+	// Loki is an API, so serve it on both listeners. Redirects can change POST
+	// requests and break clients that push logs over HTTP.
 	if cfg.IngressEnabled {
-		values["gateway"].(map[string]interface{})["ingress"] = map[string]interface{}{
-			"enabled":          true,
-			"ingressClassName": "contour",
-			"annotations": map[string]interface{}{
-				"cert-manager.io/cluster-issuer": "foundry-ca-issuer",
-			},
-			"hosts": []map[string]interface{}{
-				{
-					"host": cfg.IngressHost,
-					"paths": []map[string]interface{}{
-						{
-							"path":     "/",
-							"pathType": "Prefix",
-						},
-					},
+		gatewayroute.AppendObjects(values, "extraObjects",
+			gatewayroute.Backend(gatewayroute.BackendOptions{
+				Name:           "loki",
+				Namespace:      cfg.Namespace,
+				Hostname:       cfg.IngressHost,
+				ParentSections: []string{"http", "https"},
+				ServiceName:    "loki-gateway",
+				ServicePort:    80,
+				Ownership: gatewayroute.Ownership{
+					Component:        "loki",
+					ManagedBy:        "Helm",
+					ReleaseName:      releaseName,
+					ReleaseNamespace: cfg.Namespace,
 				},
-			},
-			"tls": []map[string]interface{}{
-				{
-					"hosts":      []string{cfg.IngressHost},
-					"secretName": "loki-tls",
-				},
-			},
-		}
+			}),
+		)
 	}
 
 	// Disable test pod

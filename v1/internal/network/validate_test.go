@@ -79,9 +79,8 @@ func TestValidateIPs(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			// A kube-vip VIP is a /32 carried as a secondary address on the LAN
-			// interface; it is not required to be a member of the LAN subnet.
-			// See docs/network-planes.md.
+			// The kube-vip VIP is a /32 on the foundry-vip interface; it is not
+			// required to be a member of the LAN subnet.
 			name: "VIP outside the LAN subnet is allowed",
 			cfg: &config.Config{
 				Network: &config.NetworkConfig{
@@ -172,9 +171,9 @@ func TestValidateIPs(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			// node_ip is the LAN data-plane address; `address` is the
-			// SSH/management address and may be on the tailnet.
-			name: "node_ip is checked instead of a CGNAT management address",
+			// A Tailscale address is a valid node address: upstream VIP isolation
+			// runs Flannel on tailscale0 for such a node.
+			name: "a Tailscale (CGNAT) node address is accepted",
 			cfg: &config.Config{
 				Network: &config.NetworkConfig{
 					Gateway: "192.168.1.1",
@@ -184,7 +183,6 @@ func TestValidateIPs(t *testing.T) {
 					{
 						Hostname:         "blue1",
 						Address:          "100.81.89.62", // reached over Tailscale
-						NodeIP:           "192.168.1.185",
 						TailscaleAddress: "100.81.89.62",
 						Roles:            []string{host.RoleClusterControlPlane},
 					},
@@ -197,10 +195,8 @@ func TestValidateIPs(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			// Subnet membership is not the invariant. A node_ip on another
-			// subnet is still exclusively the node's own, non-floating, and not
-			// an overlay address, so Flannel can use it.
-			name: "a node_ip outside the LAN subnet is accepted when exclusively owned",
+			// The VIP must never be a node address.
+			name: "a host address equal to the API VIP is rejected",
 			cfg: &config.Config{
 				Network: &config.NetworkConfig{
 					Gateway: "192.168.1.1",
@@ -209,55 +205,7 @@ func TestValidateIPs(t *testing.T) {
 				Hosts: []*host.Host{
 					{
 						Hostname: "blue1",
-						Address:  "100.81.89.62",
-						NodeIP:   "192.168.2.185", // another subnet, still owned
-						Roles:    []string{host.RoleClusterControlPlane},
-					},
-				},
-				Cluster: config.ClusterConfig{
-					Name: "test", PrimaryDomain: "example.com", VIP: "10.0.0.11",
-				},
-				Components: config.ComponentMap{"k3s": config.ComponentConfig{}},
-			},
-			wantErr: false,
-		},
-		{
-			// A CGNAT address is an overlay address, so it cannot serve as the
-			// Flannel endpoint; K3sNodeIP supplies the message.
-			name: "CGNAT address without node_ip is rejected",
-			cfg: &config.Config{
-				Network: &config.NetworkConfig{
-					Gateway: "192.168.1.1",
-					Netmask: "255.255.255.0",
-				},
-				Hosts: []*host.Host{
-					{
-						Hostname: "blue1",
-						Address:  "100.81.89.62",
-						Roles:    []string{host.RoleClusterControlPlane},
-					},
-				},
-				Cluster: config.ClusterConfig{
-					Name: "test", PrimaryDomain: "example.com", VIP: "10.0.0.11",
-				},
-				Components: config.ComponentMap{"k3s": config.ComponentConfig{}},
-			},
-			wantErr: true,
-			errMsg:  "100.64.0.0/10",
-		},
-		{
-			// The fault on blue1: node_ip set to the floating API VIP.
-			name: "node_ip equal to the API VIP is rejected",
-			cfg: &config.Config{
-				Network: &config.NetworkConfig{
-					Gateway: "192.168.1.1",
-					Netmask: "255.255.255.0",
-				},
-				Hosts: []*host.Host{
-					{
-						Hostname: "blue1",
-						Address:  "192.168.1.185",
-						NodeIP:   "10.0.0.11",
+						Address:  "10.0.0.11",
 						Roles:    []string{host.RoleClusterControlPlane},
 					},
 				},
@@ -270,7 +218,7 @@ func TestValidateIPs(t *testing.T) {
 			errMsg:  "is the API VIP",
 		},
 		{
-			name: "two hosts sharing a node_ip are rejected",
+			name: "two hosts sharing an address are rejected",
 			cfg: &config.Config{
 				Network: &config.NetworkConfig{
 					Gateway: "192.168.1.1",
@@ -278,11 +226,11 @@ func TestValidateIPs(t *testing.T) {
 				},
 				Hosts: []*host.Host{
 					{
-						Hostname: "blue1", Address: "192.168.1.185", NodeIP: "192.168.1.185",
+						Hostname: "blue1", Address: "192.168.1.185",
 						Roles: []string{host.RoleClusterControlPlane},
 					},
 					{
-						Hostname: "blue2", Address: "192.168.1.97", NodeIP: "192.168.1.185",
+						Hostname: "blue2", Address: "192.168.1.185",
 						Roles: []string{host.RoleClusterWorker},
 					},
 				},
@@ -292,7 +240,7 @@ func TestValidateIPs(t *testing.T) {
 				Components: config.ComponentMap{"k3s": config.ComponentConfig{}},
 			},
 			wantErr: true,
-			errMsg:  "share node IP",
+			errMsg:  "share address",
 		},
 		{
 			// The live topology: LAN nodes, a /32 VIP on another network, and
@@ -305,15 +253,15 @@ func TestValidateIPs(t *testing.T) {
 				},
 				Hosts: []*host.Host{
 					{
-						Hostname: "blue1", Address: "192.168.1.185", NodeIP: "192.168.1.185",
+						Hostname: "blue1", Address: "192.168.1.185",
 						TailscaleAddress: "100.81.89.62", Roles: []string{host.RoleClusterControlPlane},
 					},
 					{
-						Hostname: "blue2", Address: "192.168.1.97", NodeIP: "192.168.1.97",
+						Hostname: "blue2", Address: "192.168.1.97",
 						TailscaleAddress: "100.125.196.1", Roles: []string{host.RoleClusterWorker},
 					},
 					{
-						Hostname: "refurb", Address: "192.168.1.253", NodeIP: "192.168.1.253",
+						Hostname: "refurb", Address: "192.168.1.253",
 						TailscaleAddress: "100.70.90.12", Roles: []string{host.RoleClusterWorker},
 					},
 				},
@@ -971,56 +919,4 @@ func (m *mockSSHExecutor) Exec(command string) (*ssh.ExecResult, error) {
 	}
 
 	return nil, fmt.Errorf("no mock result configured for command: %s", command)
-}
-
-// TestValidateFlannelEndpointsRespectsSubstrate covers a bug found by running
-// the real config: ValidateFlannelEndpoints applied the LAN address rules
-// unconditionally, so a legitimate tailscale-substrate cluster was rejected by
-// the CGNAT guard before the substrate check ever ran.
-func TestValidateFlannelEndpointsRespectsSubstrate(t *testing.T) {
-	tailnetCluster := func() *config.Config {
-		return &config.Config{
-			Cluster: config.ClusterConfig{
-				Name: "test", PrimaryDomain: "local",
-				VIP: "10.0.0.11", NetworkSubstrate: "tailscale",
-			},
-			Hosts: []*host.Host{
-				{Hostname: "blue1", Address: "100.81.89.62", TailscaleAddress: "100.81.89.62",
-					Roles: []string{host.RoleClusterControlPlane}},
-				{Hostname: "blue2", Address: "100.125.196.1", TailscaleAddress: "100.125.196.1",
-					Roles: []string{host.RoleClusterWorker}},
-			},
-		}
-	}
-
-	t.Run("tailnet addresses are accepted on the tailscale substrate", func(t *testing.T) {
-		require.NoError(t, ValidateFlannelEndpoints(tailnetCluster()))
-	})
-
-	t.Run("the same hosts are rejected on the LAN substrate", func(t *testing.T) {
-		cfg := tailnetCluster()
-		cfg.Cluster.NetworkSubstrate = ""
-		err := ValidateFlannelEndpoints(cfg)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "100.64.0.0/10")
-	})
-
-	t.Run("an explicit CGNAT node_ip on the LAN points at the substrate switch", func(t *testing.T) {
-		cfg := tailnetCluster()
-		cfg.Cluster.NetworkSubstrate = ""
-		for _, h := range cfg.Hosts {
-			h.NodeIP = h.TailscaleAddress
-		}
-		err := ValidateFlannelEndpoints(cfg)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "network_substrate")
-	})
-
-	t.Run("a host missing its tailnet address is named", func(t *testing.T) {
-		cfg := tailnetCluster()
-		cfg.Hosts[1].TailscaleAddress = ""
-		err := ValidateFlannelEndpoints(cfg)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "blue2")
-	})
 }
