@@ -65,7 +65,7 @@ func runNodeAdd(ctx context.Context, cmd *cli.Command) error {
 	if cfg.Cluster.Name == "" {
 		return fmt.Errorf("cluster configuration not found")
 	}
-	if cfg.Network == nil || cfg.Cluster.VIP == "" {
+	if cfg.Network == nil || cfg.Cluster.ValidateVIPPresent() != nil {
 		return fmt.Errorf("network configuration with k8s_vip required")
 	}
 
@@ -96,7 +96,7 @@ func runNodeAdd(ctx context.Context, cmd *cli.Command) error {
 
 	// Add node to cluster
 	fmt.Printf("Adding node %s to cluster %s...\n", hostname, cfg.Cluster.Name)
-	if err := addNodeToCluster(ctx, hostname, nodeRole, cfg); err != nil {
+	if err := addNodeToCluster(ctx, hostname, nodeRole, cfg, configPath); err != nil {
 		return fmt.Errorf("failed to add node: %w", err)
 	}
 	if err := reconcileARM64NodeTaints(ctx, hostname); err != nil {
@@ -199,7 +199,7 @@ func printNodeAddPlan(hostname string, role *k3s.DeterminedRole, cfg *config.Con
 	}
 	fmt.Printf("  Role: %s\n", roleStr)
 	fmt.Printf("  Cluster: %s\n", cfg.Cluster.Name)
-	fmt.Printf("  VIP: %s\n", cfg.Cluster.VIP)
+	fmt.Printf("  VIP: %s\n", cfg.Cluster.DescribeVIP())
 
 	if len(labels) > 0 {
 		fmt.Printf("  Labels:\n")
@@ -217,13 +217,16 @@ func printNodeAddPlan(hostname string, role *k3s.DeterminedRole, cfg *config.Con
 		fmt.Printf("  3. Join as worker (agent mode)\n")
 	}
 	fmt.Printf("  4. Verify node appears in cluster\n")
+	if role.IsControlPlane && cfg.Cluster.UsesTailscaleVIP() {
+		fmt.Printf("     Then offer the Tailscale Service from %s\n", hostname)
+	}
 	if len(labels) > 0 {
 		fmt.Printf("  5. Apply node labels\n")
 	}
 }
 
 // addNodeToCluster performs the actual node addition
-func addNodeToCluster(ctx context.Context, hostname string, nodeRole *k3s.DeterminedRole, cfg *config.Config) error {
+func addNodeToCluster(ctx context.Context, hostname string, nodeRole *k3s.DeterminedRole, cfg *config.Config, configPath string) error {
 	// Step 1: Get OpenBAO client
 	fmt.Println("Connecting to OpenBAO...")
 	openbaoAddr, err := cfg.GetPrimaryOpenBAOURL()
@@ -258,6 +261,17 @@ func addNodeToCluster(ctx context.Context, hostname string, nodeRole *k3s.Determ
 	}
 	defer conn.Close()
 
+	var tailnetVIP *tailscaleVIP
+	if cfg.Cluster.UsesTailscaleVIP() {
+		tailnetVIP, err = newTailscaleVIP(ctx, cfg, openbaoClient, false)
+		if err != nil {
+			return err
+		}
+		if err := tailnetVIP.prepareNodeAdd(ctx, cfg, configPath, hostname, nodeRole.IsControlPlane); err != nil {
+			return fmt.Errorf("prepare the Tailscale VIP: %w", err)
+		}
+	}
+
 	// Step 4: Build K3s config
 	serverURL := fmt.Sprintf("https://%s:6443", cfg.Cluster.VIP)
 	k3sConfig := &k3s.Config{
@@ -267,12 +281,14 @@ func addNodeToCluster(ctx context.Context, hostname string, nodeRole *k3s.Determ
 		AgentToken:    tokens.AgentToken,
 		VIP:           cfg.Cluster.VIP,
 		AllowCGNATVIP: cfg.Cluster.AllowCGNATVIP,
+		VIPProvider:   cfg.Cluster.VIPProvider,
 		TLSSANs: []string{
 			cfg.Cluster.VIP,
 			fmt.Sprintf("%s.%s", cfg.Cluster.Name, cfg.Cluster.PrimaryDomain),
 		},
 		DisableComponents: []string{"traefik", "servicelb"},
 	}
+	k3sConfig.TLSSANs = append(k3sConfig.TLSSANs, tailnetVIP.certificateNames()...)
 	if targetHost, err := host.Get(hostname); err == nil {
 		k3sConfig.TLSSANs = append(k3sConfig.TLSSANs, tailscaleSANs([]*host.Host{targetHost})...)
 	}
@@ -315,19 +331,25 @@ func addNodeToCluster(ctx context.Context, hostname string, nodeRole *k3s.Determ
 		if err := reconcileClusterNetwork(ctx, cfg, false); err != nil {
 			return err
 		}
-		networkHost, err := host.Get(hostname)
-		if err != nil {
-			return err
+		if !cfg.Cluster.UsesTailscaleVIP() {
+			networkHost, err := host.Get(hostname)
+			if err != nil {
+				return err
+			}
+			if err := k3s.PrepareVIPHost(k3s.NetworkHost{Name: hostname, Address: networkHost.Address, Executor: conn}); err != nil {
+				return err
+			}
 		}
-		if err := k3s.PrepareVIPHost(k3s.NetworkHost{Name: hostname, Address: networkHost.Address, Executor: conn}); err != nil {
-			return err
-		}
-		if err := k3s.JoinControlPlane(ctx, conn, serverURL, tokens, k3sConfig); err != nil {
+		if err := tailnetVIP.joinControlPlane(ctx, hostname, conn, func() error {
+			return k3s.JoinControlPlane(ctx, conn, serverURL, tokens, k3sConfig)
+		}); err != nil {
 			return fmt.Errorf("failed to join control plane: %w", err)
 		}
 	} else {
 		fmt.Printf("Joining %s as worker node...\n", hostname)
-		if err := k3s.JoinWorker(ctx, conn, serverURL, tokens, k3sConfig); err != nil {
+		if err := tailnetVIP.joinWorker(ctx, hostname, conn, func() error {
+			return k3s.JoinWorker(ctx, conn, serverURL, tokens, k3sConfig)
+		}); err != nil {
 			return fmt.Errorf("failed to join worker: %w", err)
 		}
 	}

@@ -203,6 +203,9 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 	serviceConfig := map[string]interface{}{
 		"type": "LoadBalancer",
 	}
+	if cfg.EnvoyServiceType != nil {
+		serviceConfig["type"] = *cfg.EnvoyServiceType
+	}
 
 	// Configure for bare metal with kube-vip
 	if cfg.UseKubeVIP {

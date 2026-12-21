@@ -19,6 +19,7 @@ type Config struct {
 	AdditionalRegistries []AdditionalRegistry `json:"additional_registries,omitempty" yaml:"additional_registries,omitempty"`
 	EtcdArgs             []string             `json:"etcd_args,omitempty" yaml:"etcd_args,omitempty"`
 	AllowCGNATVIP        *bool                `json:"allow_cgnat_vip,omitempty" yaml:"allow_cgnat_vip,omitempty"`
+	VIPProvider          *string              `json:"vip_provider,omitempty" yaml:"vip_provider,omitempty"`
 }
 
 // AdditionalRegistry represents a structured data type

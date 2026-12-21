@@ -55,7 +55,7 @@ func runNodeRemove(ctx context.Context, cmd *cli.Command) error {
 	if cfg.Cluster.Name == "" {
 		return fmt.Errorf("cluster configuration not found")
 	}
-	if cfg.Network == nil || cfg.Cluster.VIP == "" {
+	if cfg.Network == nil || cfg.Cluster.ValidateVIPPresent() != nil {
 		return fmt.Errorf("network configuration with k8s_vip required")
 	}
 
@@ -104,6 +104,9 @@ func printNodeRemovePlan(hostname string, cfg *config.Config) {
 	fmt.Printf("  2. Connect to Kubernetes API\n")
 	fmt.Printf("  3. Cordon node %s (mark unschedulable)\n", hostname)
 	fmt.Printf("  4. Drain node %s (evict all pods)\n", hostname)
+	if cfg.Cluster.UsesTailscaleVIP() {
+		fmt.Printf("     Stop offering the Tailscale Service from %s, if it does\n", hostname)
+	}
 	fmt.Printf("  5. Delete node from cluster\n")
 	fmt.Printf("  6. Connect to %s via SSH\n", hostname)
 	fmt.Printf("  7. Uninstall K3s from node\n")
@@ -153,6 +156,11 @@ func removeNodeFromCluster(ctx context.Context, hostname string, cfg *config.Con
 	fmt.Printf("Draining node %s (this may take a few minutes)...\n", nodeName)
 	if err := k8sClient.DrainNode(ctx, nodeName, 300*time.Second); err != nil {
 		return fmt.Errorf("failed to drain node: %w", err)
+	}
+
+	// Stop sending API traffic to the node while its API server still works.
+	if cfg.Cluster.UsesTailscaleVIP() {
+		withdrawFromTailscaleVIP(cfg, hostname, connectForVIP)
 	}
 
 	// Step 6: Delete node from cluster

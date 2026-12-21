@@ -124,21 +124,25 @@ func runPlan(ctx context.Context, cmd *cli.Command) error {
 	fmt.Println()
 
 	// Kubernetes VIP
-	fmt.Println()
-	fmt.Println("Kubernetes VIP")
-	fmt.Println("This is a virtual IP for the Kubernetes API server (kube-vip).")
-	fmt.Println("It must be unique and not used by any infrastructure host.")
-	if cfg.Network.DHCPRange != nil {
-		fmt.Printf("It should be outside the DHCP range (%s - %s).\n",
-			cfg.Network.DHCPRange.Start, cfg.Network.DHCPRange.End)
-	}
-	fmt.Println()
+	if cfg.Cluster.UsesTailscaleVIP() {
+		fmt.Printf("\nKubernetes VIP: %s\n", cfg.Cluster.DescribeVIP())
+	} else {
+		fmt.Println()
+		fmt.Println("Kubernetes VIP")
+		fmt.Println("This is a virtual IP for the Kubernetes API server (kube-vip).")
+		fmt.Println("It must be unique and not used by any infrastructure host.")
+		if cfg.Network.DHCPRange != nil {
+			fmt.Printf("It should be outside the DHCP range (%s - %s).\n",
+				cfg.Network.DHCPRange.Start, cfg.Network.DHCPRange.End)
+		}
+		fmt.Println()
 
-	k8sVIP, err := promptString("Kubernetes VIP", cfg.Cluster.VIP, "192.168.1.100")
-	if err != nil {
-		return err
+		k8sVIP, err := promptString("Kubernetes VIP", cfg.Cluster.VIP, "192.168.1.100")
+		if err != nil {
+			return err
+		}
+		cfg.Cluster.VIP = k8sVIP
 	}
-	cfg.Cluster.VIP = k8sVIP
 
 	// TrueNAS configuration is now handled via host roles
 	// No separate TrueNAS-specific prompts needed

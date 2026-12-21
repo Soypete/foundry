@@ -32,10 +32,8 @@ func reconcileWorker(ctx context.Context, executor SSHExecutor, serverURL string
 
 	// Validate VIP if provided (worker nodes may not need full config validation)
 	if cfg.VIP != "" {
-		// Dereference AllowCGNATVIP pointer (defaults to false if nil)
-		allowCGNAT := cfg.AllowCGNATVIP != nil && *cfg.AllowCGNATVIP
-		if err := ValidateVIP(cfg.VIP, allowCGNAT); err != nil {
-			return fmt.Errorf("VIP validation failed: %w", err)
+		if err := cfg.validateVIP(); err != nil {
+			return err
 		}
 	}
 

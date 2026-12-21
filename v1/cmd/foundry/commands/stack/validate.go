@@ -185,11 +185,7 @@ func validateVIPConfig(cfg *config.Config) error {
 	// but we can add additional checks here
 
 	// Ensure VIP is set
-	if cfg.Cluster.VIP == "" {
-		return fmt.Errorf("cluster.vip is required")
-	}
-
-	return nil
+	return cfg.Cluster.ValidateVIPPresent()
 }
 
 // validateClusterConfig validates cluster configuration
@@ -270,8 +266,9 @@ func collectConfigWarnings(cfg *config.Config) []string {
 // the LAN needs a tailnet route to the active VIP holder. The address is also what gets added to the API certificate SANs, so it
 // must be set before provisioning for remote access to work at all.
 func warnMissingControlPlaneTailscaleAddress(cfg *config.Config) []string {
+	// A Tailscale VIP is already on the tailnet, so it needs no route.
 	cpHosts := cfg.GetClusterControlPlaneHosts()
-	if len(cpHosts) == 0 {
+	if len(cpHosts) == 0 || cfg.Cluster.UsesTailscaleVIP() {
 		return nil
 	}
 

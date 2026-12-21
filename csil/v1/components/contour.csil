@@ -23,6 +23,7 @@ Config = {
     create_gateway_certificate: bool @go_name("CreateGatewayCertificate"), ; Create TLS Certificate for HTTPS listener, default: true
     ? listeners: [* ContourListener] @go_name("Listeners"),     ; Additional L4 (TCP/TLS) listeners to add to the Gateway and expose on the Envoy service
     ? envoy_timeouts: ContourEnvoyTimeouts @go_name("EnvoyTimeouts"), ; Envoy timeouts written to spec.envoy.timeouts of the ContourConfiguration
+    ? envoy_service_type: text @go_name("EnvoyServiceType"),  ; Envoy Service type without a cluster VIP, default: LoadBalancer (ClusterIP with a Tailscale VIP)
     values: {* text => any},            ; Additional Helm values to pass to the chart
 }
 

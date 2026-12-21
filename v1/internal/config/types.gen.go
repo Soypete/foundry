@@ -39,11 +39,13 @@ type DNSZone struct {
 
 // ClusterConfig represents a structured data type
 type ClusterConfig struct {
-	Name          string  `json:"name" yaml:"name"`
-	Domain        *string `json:"domain,omitempty" yaml:"domain,omitempty"`
-	PrimaryDomain string  `json:"primary_domain" yaml:"primary_domain"`
-	VIP           string  `json:"vip" yaml:"vip"`
-	AllowCGNATVIP *bool   `json:"allow_cgnat_vip,omitempty" yaml:"allow_cgnat_vip,omitempty"`
+	Name           string  `json:"name" yaml:"name"`
+	Domain         *string `json:"domain,omitempty" yaml:"domain,omitempty"`
+	PrimaryDomain  string  `json:"primary_domain" yaml:"primary_domain"`
+	VIP            string  `json:"vip" yaml:"vip"`
+	AllowCGNATVIP  *bool   `json:"allow_cgnat_vip,omitempty" yaml:"allow_cgnat_vip,omitempty"`
+	VIPProvider    *string `json:"vip_provider,omitempty" yaml:"vip_provider,omitempty"`
+	VIPServiceName *string `json:"vip_service_name,omitempty" yaml:"vip_service_name,omitempty"`
 }
 
 // ComponentMap is a type alias

@@ -12,6 +12,7 @@ func Commands() *cli.Command {
 		Commands: []*cli.Command{
 			initCommand(),
 			networkCommand(),
+			apiVIPCommand(),
 			nodeCommands(),
 			NewStatusCommand(),
 		},
