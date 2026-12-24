@@ -262,6 +262,10 @@ func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, sta
 	case "gateway-controller":
 		componentWithClients = gatewaycontroller.NewComponent(helmClient, k8sClient)
 	case "cert-manager":
+		// cert-manager takes its clients from the component config, not its
+		// constructor. Without them its Install fails with "helm_client not
+		// provided".
+		addCertManagerClients(cfg, helmClient, k8sClient)
 		componentWithClients = certmanager.NewComponent(nil)
 	case "storage":
 		// Handle storage-specific flags
@@ -427,6 +431,13 @@ func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, sta
 
 // applyClusterRuntimeValues passes cluster-owned values to components that
 // need them. Component settings cannot replace these values.
+// addCertManagerClients puts the Helm and Kubernetes clients where the
+// cert-manager component looks for them: in its component config.
+func addCertManagerClients(cfg component.ComponentConfig, helmClient certmanager.HelmClient, k8sClient certmanager.K8sClient) {
+	cfg["helm_client"] = helmClient
+	cfg["k8s_client"] = k8sClient
+}
+
 func applyClusterRuntimeValues(stackConfig *config.Config, name string, runtimeConfig component.ComponentConfig) {
 	if stackConfig == nil {
 		return
