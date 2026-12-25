@@ -479,3 +479,24 @@ func TestGenerateRandomKey_DifferentLength(t *testing.T) {
 	// Keys should be 64 chars (32 bytes * 2 for hex encoding)
 	assert.Len(t, key, 64)
 }
+
+func TestParseConfig_MetadataStorage(t *testing.T) {
+	cfg, err := ParseConfig(component.ComponentConfig{"metadata_storage": "persistentVolumeClaim"})
+	require.NoError(t, err)
+	assert.Equal(t, MetadataStoragePVC, cfg.MetadataStorage)
+
+	cfg, err = ParseConfig(component.ComponentConfig{})
+	require.NoError(t, err)
+	assert.Empty(t, cfg.MetadataStorage, "unset must stay empty so existing releases keep hostPath")
+}
+
+func TestValidate_MetadataStorage(t *testing.T) {
+	for _, v := range []string{"", MetadataStoragePVC, MetadataStorageHostPath} {
+		cfg := DefaultConfig()
+		cfg.MetadataStorage = v
+		assert.NoError(t, cfg.Validate(), v)
+	}
+	cfg := DefaultConfig()
+	cfg.MetadataStorage = "pvc"
+	assert.ErrorContains(t, cfg.Validate(), "metadata_storage")
+}

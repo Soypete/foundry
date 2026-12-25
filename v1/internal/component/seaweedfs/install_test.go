@@ -244,7 +244,7 @@ func TestBuildHelmValues_Basic(t *testing.T) {
 		Values:         map[string]interface{}{},
 	}
 
-	values := buildHelmValues(cfg)
+	values := buildHelmValues(cfg, MetadataStoragePVC)
 
 	// Check master config
 	masterConfig, ok := values["master"].(map[string]interface{})
@@ -450,16 +450,16 @@ func TestBuildHelmValues_MultiReplica(t *testing.T) {
 		Values:         map[string]interface{}{},
 	}
 
-	values := buildHelmValues(cfg)
+	values := buildHelmValues(cfg, MetadataStoragePVC)
 
 	// Check master config
 	masterConfig, ok := values["master"].(map[string]interface{})
 	require.True(t, ok)
 	assert.Equal(t, 3, masterConfig["replicas"])
 
-	masterPersistence, ok := masterConfig["persistence"].(map[string]interface{})
+	masterData, ok := masterConfig["data"].(map[string]interface{})
 	require.True(t, ok)
-	assert.Equal(t, "longhorn", masterPersistence["storageClass"])
+	assert.Equal(t, "longhorn", masterData["storageClass"])
 
 	// Check volume config
 	volumeConfig, ok := values["volume"].(map[string]interface{})
@@ -477,9 +477,9 @@ func TestBuildHelmValues_MultiReplica(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, 2, filerConfig["replicas"])
 
-	filerPersistence, ok := filerConfig["persistence"].(map[string]interface{})
+	filerData, ok := filerConfig["data"].(map[string]interface{})
 	require.True(t, ok)
-	assert.Equal(t, "longhorn", filerPersistence["storageClass"])
+	assert.Equal(t, "longhorn", filerData["storageClass"])
 }
 
 func TestBuildHelmValues_CustomValues(t *testing.T) {
@@ -497,7 +497,7 @@ func TestBuildHelmValues_CustomValues(t *testing.T) {
 		},
 	}
 
-	values := buildHelmValues(cfg)
+	values := buildHelmValues(cfg, MetadataStoragePVC)
 
 	// Custom values should be preserved
 	assert.Equal(t, "value", values["custom"])
@@ -569,4 +569,103 @@ func TestContainsSubstring(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestResolveMetadataStorage(t *testing.T) {
+	tests := []struct {
+		name          string
+		setting       string
+		releaseExists bool
+		want          string
+	}{
+		{"new install defaults to PVC", "", false, MetadataStoragePVC},
+		{"existing release keeps hostPath", "", true, MetadataStorageHostPath},
+		{"explicit PVC on existing release", MetadataStoragePVC, true, MetadataStoragePVC},
+		{"explicit hostPath on new install", MetadataStorageHostPath, false, MetadataStorageHostPath},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := resolveMetadataStorage(&Config{MetadataStorage: tt.setting}, tt.releaseExists)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestBuildHelmValues_MetadataPVC(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.StorageClass = "longhorn"
+
+	values := buildHelmValues(cfg, MetadataStoragePVC)
+
+	for component, size := range map[string]string{"master": masterDataSize, "filer": filerDataSize} {
+		c := values[component].(map[string]interface{})
+		assert.NotContains(t, c, "persistence", "%s: the chart has no persistence key", component)
+		data, ok := c["data"].(map[string]interface{})
+		require.True(t, ok, "%s.data must be set", component)
+		assert.Equal(t, MetadataStoragePVC, data["type"])
+		assert.Equal(t, size, data["size"])
+		assert.Equal(t, "longhorn", data["storageClass"])
+	}
+}
+
+func TestBuildHelmValues_MetadataPVCWithoutStorageClassUsesClusterDefault(t *testing.T) {
+	values := buildHelmValues(DefaultConfig(), MetadataStoragePVC)
+
+	data := values["filer"].(map[string]interface{})["data"].(map[string]interface{})
+	assert.NotContains(t, data, "storageClass")
+}
+
+func TestBuildHelmValues_MetadataHostPathLeavesChartDefault(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.StorageClass = "longhorn"
+
+	values := buildHelmValues(cfg, MetadataStorageHostPath)
+
+	for _, component := range []string{"master", "filer"} {
+		c := values[component].(map[string]interface{})
+		assert.NotContains(t, c, "data", "%s: hostPath must not override the chart default", component)
+		assert.NotContains(t, c, "persistence", component)
+	}
+}
+
+func TestInstall_NewInstallUsesMetadataPVC(t *testing.T) {
+	helmClient := &mockHelmClient{}
+	k8sClient := &mockK8sClient{serviceMonitorCRDExists: true, pods: []*k8s.Pod{{Name: "seaweedfs-master-0", Namespace: "seaweedfs", Status: "Running"}}}
+	cfg := DefaultConfig()
+	cfg.AccessKey, cfg.SecretKey = "k", "s"
+
+	require.NoError(t, Install(context.Background(), helmClient, k8sClient, cfg))
+
+	require.Len(t, helmClient.chartsInstalled, 1)
+	master := helmClient.chartsInstalled[0].Values["master"].(map[string]interface{})
+	assert.Equal(t, MetadataStoragePVC, master["data"].(map[string]interface{})["type"])
+}
+
+func TestInstall_ExistingReleaseKeepsHostPath(t *testing.T) {
+	helmClient := &mockHelmClient{listReleases: []helm.Release{{Name: "seaweedfs", Namespace: "seaweedfs", Status: "deployed"}}}
+	k8sClient := &mockK8sClient{serviceMonitorCRDExists: true, pods: []*k8s.Pod{{Name: "seaweedfs-master-0", Namespace: "seaweedfs", Status: "Running"}}}
+	cfg := DefaultConfig()
+	cfg.AccessKey, cfg.SecretKey = "k", "s"
+
+	require.NoError(t, Install(context.Background(), helmClient, k8sClient, cfg))
+
+	require.Len(t, helmClient.upgradeCalls, 1)
+	for _, component := range []string{"master", "filer"} {
+		c := helmClient.upgradeCalls[0].Values[component].(map[string]interface{})
+		assert.NotContains(t, c, "data", component)
+	}
+}
+
+func TestInstall_ExistingReleaseMigratedToPVC(t *testing.T) {
+	helmClient := &mockHelmClient{listReleases: []helm.Release{{Name: "seaweedfs", Namespace: "seaweedfs", Status: "deployed"}}}
+	k8sClient := &mockK8sClient{serviceMonitorCRDExists: true, pods: []*k8s.Pod{{Name: "seaweedfs-master-0", Namespace: "seaweedfs", Status: "Running"}}}
+	cfg := DefaultConfig()
+	cfg.AccessKey, cfg.SecretKey = "k", "s"
+	cfg.MetadataStorage = MetadataStoragePVC
+
+	require.NoError(t, Install(context.Background(), helmClient, k8sClient, cfg))
+
+	require.Len(t, helmClient.upgradeCalls, 1)
+	filer := helmClient.upgradeCalls[0].Values["filer"].(map[string]interface{})
+	assert.Equal(t, MetadataStoragePVC, filer["data"].(map[string]interface{})["type"])
 }
