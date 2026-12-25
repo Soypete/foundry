@@ -284,6 +284,12 @@ func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, sta
 		}
 		componentWithClients = componentStorage.NewComponent(helmClient, k8sClient)
 	case "seaweedfs":
+		accessKey, secretKey, err := resolveSeaweedFSCredentials(ctx, stackConfigPath(cmd), stackConfig)
+		if err != nil {
+			return fmt.Errorf("failed to resolve SeaweedFS S3 keys: %w", err)
+		}
+		cfg["access_key"] = accessKey
+		cfg["secret_key"] = secretKey
 		componentWithClients = seaweedfs.NewComponent(helmClient, k8sClient)
 	case "prometheus":
 		// Auto-populate external targets for infrastructure services
@@ -294,7 +300,7 @@ func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, sta
 		componentWithClients = prometheus.NewComponent(helmClient, k8sClient)
 	case "loki":
 		// Get SeaweedFS credentials (from stack config, falling back to a k8s secret)
-		seaweedfsKey, seaweedfsSecret, err := getSeaweedFSCredentials(stackConfig, k8sClient)
+		seaweedfsKey, seaweedfsSecret, err := getSeaweedFSCredentials(ctx, stackConfigPath(cmd), stackConfig, k8sClient)
 		if err != nil {
 			return fmt.Errorf("failed to get SeaweedFS credentials: %w", err)
 		}
@@ -378,7 +384,7 @@ func installK8sComponent(ctx context.Context, cmd *cli.Command, name string, sta
 		}
 		// Resolve credentials from SeaweedFS only when not explicitly provided.
 		if !hasNonEmptyString(cfg, "s3_access_key") || !hasNonEmptyString(cfg, "s3_secret_key") {
-			seaweedfsKey, seaweedfsSecret, err := getSeaweedFSCredentials(stackConfig, k8sClient)
+			seaweedfsKey, seaweedfsSecret, err := getSeaweedFSCredentials(ctx, stackConfigPath(cmd), stackConfig, k8sClient)
 			if err != nil {
 				return fmt.Errorf("failed to get SeaweedFS credentials: %w", err)
 			}
@@ -539,29 +545,109 @@ func hasNonEmptyString(cfg component.ComponentConfig, key string) bool {
 	return ok && s != ""
 }
 
-// getSeaweedFSCredentials resolves the SeaweedFS S3 access/secret keys.
+// newSeaweedFSSecretStore opens the OpenBAO store for the SeaweedFS keys.
+// Tests replace it.
+var newSeaweedFSSecretStore = func(stackConfig *config.Config) (seaweedfs.SecretStore, error) {
+	if stackConfig == nil {
+		return nil, fmt.Errorf("no stack config")
+	}
+	client, err := createOpenBAOClient(stackConfig)
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
+// resolveSeaweedFSCredentials returns the SeaweedFS S3 admin keys.
 //
-// The authoritative source is the stack config's seaweedfs component
-// (components.seaweedfs.access_key / secret_key) — these are the keys that
-// Loki and Velero are wired to use, and SeaweedFS S3 runs with auth disabled
-// by default so there is no dedicated S3-credentials secret to read. For older
-// or custom setups that do publish a "seaweedfs" secret (keys accessKey/secretKey),
-// we fall back to it.
-func getSeaweedFSCredentials(stackConfig *config.Config, k8sClient *k8s.Client) (string, string, error) {
-	// Primary: stack config seaweedfs component.
+// OpenBAO (foundry-core/seaweedfs) is the authoritative copy. Literal keys in
+// components.seaweedfs are stored there on first use and replaced in stack.yaml
+// with ${secret:...} references, the same way Tailscale's OAuth credentials
+// are handled. Without a usable OpenBAO, literal keys are still used as before.
+//
+// configPath is the stack.yaml to rewrite; empty skips the rewrite.
+func resolveSeaweedFSCredentials(ctx context.Context, configPath string, stackConfig *config.Config) (string, string, error) {
+	var configKey, configSecret string
 	if stackConfig != nil {
 		if swfs, ok := stackConfig.Components["seaweedfs"]; ok {
-			accessKey, _ := swfs.Config["access_key"].(string)
-			secretKey, _ := swfs.Config["secret_key"].(string)
-			if accessKey != "" && secretKey != "" {
-				return accessKey, secretKey, nil
-			}
+			configKey, _ = swfs.Config["access_key"].(string)
+			configSecret, _ = swfs.Config["secret_key"].(string)
 		}
+	}
+	literal := configKey != "" && configSecret != "" &&
+		!seaweedfs.IsSecretRef(configKey) && !seaweedfs.IsSecretRef(configSecret)
+
+	store, err := newSeaweedFSSecretStore(stackConfig)
+	if err == nil {
+		var key, secret string
+		var storedNew bool
+		key, secret, storedNew, err = seaweedfs.ResolveCredentials(ctx, store, configKey, configSecret)
+		if err == nil {
+			if storedNew {
+				fmt.Println("  ✓ SeaweedFS S3 keys stored in OpenBAO")
+				if rerr := replaceSeaweedFSCredentialRefs(configPath, stackConfig); rerr != nil {
+					fmt.Printf("  ⚠ Warning: keys stored, but stack.yaml still holds them in plaintext: %v\n", rerr)
+				} else {
+					fmt.Println("  ✓ stack.yaml now references the stored SeaweedFS keys")
+				}
+			}
+			return key, secret, nil
+		}
+	}
+	if literal {
+		fmt.Printf("  ⚠ Warning: could not use OpenBAO for the SeaweedFS keys (%v); using the keys in stack.yaml\n", err)
+		return configKey, configSecret, nil
+	}
+	return "", "", err
+}
+
+// stackConfigPath returns the stack.yaml path for cmd, or "" if it cannot be found.
+func stackConfigPath(cmd *cli.Command) string {
+	if cmd == nil {
+		return ""
+	}
+	path, err := config.FindConfig(cmd.String("config"))
+	if err != nil {
+		return ""
+	}
+	return path
+}
+
+// replaceSeaweedFSCredentialRefs swaps the plaintext SeaweedFS keys in
+// stack.yaml for references to the copy stored in OpenBAO.
+func replaceSeaweedFSCredentialRefs(configPath string, stackConfig *config.Config) error {
+	if configPath == "" {
+		return fmt.Errorf("stack.yaml location unknown")
+	}
+	comp, ok := stackConfig.Components["seaweedfs"]
+	if !ok {
+		return fmt.Errorf("seaweedfs component not present in config")
+	}
+	if comp.Config == nil {
+		comp.Config = map[string]interface{}{}
+	}
+	comp.Config["access_key"] = seaweedfs.AccessKeyRef
+	comp.Config["secret_key"] = seaweedfs.SecretKeyRef
+	stackConfig.Components["seaweedfs"] = comp
+	return config.Save(stackConfig, configPath)
+}
+
+// getSeaweedFSCredentials resolves the SeaweedFS S3 access/secret keys for the
+// components that use SeaweedFS (Loki, Velero).
+//
+// The authoritative source is the seaweedfs component's keys, resolved through
+// resolveSeaweedFSCredentials (OpenBAO, or literal keys in stack.yaml). For
+// older or custom setups that publish a "seaweedfs" secret (keys
+// accessKey/secretKey), we fall back to it.
+func getSeaweedFSCredentials(ctx context.Context, configPath string, stackConfig *config.Config, k8sClient *k8s.Client) (string, string, error) {
+	accessKey, secretKey, resolveErr := resolveSeaweedFSCredentials(ctx, configPath, stackConfig)
+	if resolveErr == nil {
+		return accessKey, secretKey, nil
 	}
 
 	// Fallback: legacy k8s secret named "seaweedfs" with accessKey/secretKey.
 	if k8sClient != nil {
-		secret, err := k8sClient.GetSecret(context.Background(), "seaweedfs", "seaweedfs")
+		secret, err := k8sClient.GetSecret(ctx, "seaweedfs", "seaweedfs")
 		if err == nil {
 			accessKey, okA := secret.Data["accessKey"]
 			secretKey, okS := secret.Data["secretKey"]
@@ -571,7 +657,7 @@ func getSeaweedFSCredentials(stackConfig *config.Config, k8sClient *k8s.Client) 
 		}
 	}
 
-	return "", "", fmt.Errorf("could not resolve SeaweedFS S3 credentials: set components.seaweedfs.access_key and secret_key in the stack config")
+	return "", "", fmt.Errorf("could not resolve SeaweedFS S3 credentials: %w", resolveErr)
 }
 
 // getDNSAPIKey retrieves the DNS API key from OpenBAO
