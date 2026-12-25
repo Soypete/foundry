@@ -111,6 +111,57 @@ seaweedfs:
     - loki
 ```
 
+### Master and Filer Storage
+
+The SeaweedFS master keeps its Raft state in `-mdir`, and the filer keeps every
+file's name and location in its store (leveldb2 by default). If the filer store
+is lost, the file data is still on the volume servers but can no longer be found
+by name, so S3 buckets look empty.
+
+`metadata_storage` controls where the master and filer keep this data:
+
+| Value | Where it lives |
+|-------|----------------|
+| `persistentVolumeClaim` | A PVC per pod (`master`: 1Gi, `filer`: 5Gi), using `storage_class` |
+| `hostPath` | A directory on the node running the pod (`/ssd/seaweed-master/`, `/storage/filer_store`), the chart default |
+
+Left unset, a **new install** uses `persistentVolumeClaim`, and an **existing
+release** keeps `hostPath`. Kubernetes cannot change a StatefulSet's volumes in
+place, so switching an existing release needs the migration below. A hostPath
+does not follow a rescheduled pod: if the master or filer moves to another node,
+it starts with an empty directory.
+
+```yaml
+seaweedfs:
+  storage_class: longhorn
+  metadata_storage: persistentVolumeClaim
+```
+
+#### Migrating an existing release from hostPath to PVCs
+
+S3 is unavailable for the duration (usually 10 to 15 minutes). Pause anything
+that writes to SeaweedFS first, such as database backup schedules.
+
+1. Find the node the master and filer run on, then copy their data there:
+   `tar -C / -czf /root/seaweedfs-meta.tgz storage/filer_store ssd/seaweed-master`
+2. Record each bucket's file list so you can compare afterwards:
+   `kubectl -n seaweedfs exec seaweedfs-master-0 -- sh -c 'echo "fs.ls -l /buckets" | weed shell'`
+3. Scale the S3 gateway, filer and master to 0.
+4. Delete the filer and master StatefulSets without deleting their pods' data:
+   `kubectl -n seaweedfs delete statefulset seaweedfs-filer seaweedfs-master --cascade=orphan`
+5. Set `metadata_storage: persistentVolumeClaim` and run
+   `foundry component install seaweedfs`. Helm recreates the StatefulSets with
+   new, empty PVCs.
+6. Scale the filer and master back to 0 before they write anything, then copy the
+   old directories into the new PVCs with a pod on the same node that mounts both
+   the hostPath and the PVC (`/ssd/seaweed-master/` into the master's `/data`,
+   `/storage/filer_store` into the filer's `/data`).
+7. Scale the master, then the filer, then the S3 gateway back up, and compare the
+   bucket file lists with step 2.
+
+The old directories are left in place, so setting `metadata_storage: hostPath`
+and reinstalling rolls back.
+
 ### S3 Endpoint
 
 Once deployed, SeaweedFS is accessible at:
