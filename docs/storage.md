@@ -139,25 +139,31 @@ seaweedfs:
 
 #### Migrating an existing release from hostPath to PVCs
 
-S3 is unavailable for the duration (usually 10 to 15 minutes). Pause anything
-that writes to SeaweedFS first, such as database backup schedules.
+S3 is unavailable for the duration (about 10 minutes). Pause anything that
+writes to SeaweedFS first, such as database backup schedules. The approach is to
+create the PVCs the StatefulSets will claim and fill them before Helm recreates
+the StatefulSets, so the master and filer never start empty.
 
-1. Find the node the master and filer run on, then copy their data there:
+1. Record each bucket's size so you can compare afterwards:
+   `printf 'fs.du /buckets/<bucket>\n' | kubectl -n seaweedfs exec -i seaweedfs-master-0 -- weed shell -filer=seaweedfs-filer:8888`
+   (avoid `fs.meta.save` on large buckets: it can run the filer out of memory).
+2. Scale the S3 gateway, filer and master to 0. Leave the volume servers running.
+3. On the node they ran on, back up the directories:
    `tar -C / -czf /root/seaweedfs-meta.tgz storage/filer_store ssd/seaweed-master`
-2. Record each bucket's file list so you can compare afterwards:
-   `kubectl -n seaweedfs exec seaweedfs-master-0 -- sh -c 'echo "fs.ls -l /buckets" | weed shell'`
-3. Scale the S3 gateway, filer and master to 0.
-4. Delete the filer and master StatefulSets without deleting their pods' data:
+4. Create the PVCs with the names the StatefulSets expect,
+   `data-seaweedfs-seaweedfs-master-0` (1Gi) and `data-filer-seaweedfs-filer-0`
+   (5Gi), using your `storage_class`.
+5. Run a Job pinned to that node that mounts both hostPaths read-only and both
+   PVCs, copies `/ssd/seaweed-master/` into the master PVC and
+   `/storage/filer_store` into the filer PVC (`cp -a src/. dst/`), and compares
+   checksums. Give it `ttlSecondsAfterFinished` so it removes itself.
+6. Delete the filer and master StatefulSets without touching their data:
    `kubectl -n seaweedfs delete statefulset seaweedfs-filer seaweedfs-master --cascade=orphan`
-5. Set `metadata_storage: persistentVolumeClaim` and run
-   `foundry component install seaweedfs`. Helm recreates the StatefulSets with
-   new, empty PVCs.
-6. Scale the filer and master back to 0 before they write anything, then copy the
-   old directories into the new PVCs with a pod on the same node that mounts both
-   the hostPath and the PVC (`/ssd/seaweed-master/` into the master's `/data`,
-   `/storage/filer_store` into the filer's `/data`).
-7. Scale the master, then the filer, then the S3 gateway back up, and compare the
-   bucket file lists with step 2.
+7. Set `metadata_storage: persistentVolumeClaim` and run
+   `foundry component install seaweedfs`. Helm recreates the StatefulSets, and
+   they adopt the filled PVCs.
+8. Check the filer log shows the same `filer.store.id` as before, compare bucket
+   sizes with step 1, and run a backup to prove writes work.
 
 The old directories are left in place, so setting `metadata_storage: hostPath`
 and reinstalling rolls back.
