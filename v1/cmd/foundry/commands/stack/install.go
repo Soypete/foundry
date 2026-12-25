@@ -1565,18 +1565,18 @@ const (
 	seaweedfsRegion   = "us-east-1"
 )
 
-// getOrCreateSeaweedFSCredentials retrieves SeaweedFS credentials from config or generates new ones
+// getOrCreateSeaweedFSCredentials retrieves SeaweedFS credentials from config
+// (resolving ${secret:...} references through OpenBAO) or generates new ones
 func getOrCreateSeaweedFSCredentials(cfg *config.Config) (accessKey, secretKey string) {
-	// Check if credentials already exist in config
-	if cfg.Components != nil {
-		if seaweedfsCfg, exists := cfg.Components["seaweedfs"]; exists {
-			if seaweedfsCfg.Config != nil {
-				if key, ok := seaweedfsCfg.Config["access_key"].(string); ok && key != "" {
-					if secret, ok := seaweedfsCfg.Config["secret_key"].(string); ok && secret != "" {
-						return key, secret
-					}
-				}
-			}
+	if key, secret := getSeaweedFSCredentials(cfg); key != "" && secret != "" {
+		return key, secret
+	}
+	// Keys already live in OpenBAO but could not be read: generating new ones
+	// would split SeaweedFS from Loki and Velero, so return none and let the
+	// install fail on the missing keys.
+	if cfg != nil && cfg.Components != nil {
+		if ref, _ := cfg.Components["seaweedfs"].Config["access_key"].(string); seaweedfs.IsSecretRef(ref) {
+			return "", ""
 		}
 	}
 
@@ -1611,8 +1611,7 @@ func buildSeaweedFSConfig(cfg *config.Config) component.ComponentConfig {
 	if seaweedfsCfg.Config == nil {
 		seaweedfsCfg.Config = make(map[string]any)
 	}
-	seaweedfsCfg.Config["access_key"] = accessKey
-	seaweedfsCfg.Config["secret_key"] = secretKey
+	seaweedfsCfg.Config["access_key"], seaweedfsCfg.Config["secret_key"] = storeSeaweedFSCredentials(cfg, seaweedfsCfg.Config, accessKey, secretKey)
 	cfg.Components["seaweedfs"] = seaweedfsCfg
 
 	ingressHostFiler := fmt.Sprintf("seaweedfs.%s", cfg.Cluster.PrimaryDomain)
@@ -1668,24 +1667,76 @@ s3:
 	return componentConfig
 }
 
-// getSeaweedFSCredentials retrieves SeaweedFS credentials from config
-func getSeaweedFSCredentials(cfg *config.Config) (accessKey, secretKey string) {
-	accessKey = ""
-	secretKey = ""
+// newStackSeaweedFSSecretStore opens the OpenBAO store for the SeaweedFS keys.
+// Tests replace it.
+var newStackSeaweedFSSecretStore = func(cfg *config.Config) (seaweedfs.SecretStore, error) {
+	configDir, err := config.GetConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	openBAOAddr, err := cfg.GetPrimaryOpenBAOURL()
+	if err != nil {
+		return nil, err
+	}
+	keysData, err := os.ReadFile(filepath.Join(configDir, "openbao-keys", cfg.Cluster.Name, "keys.json"))
+	if err != nil {
+		return nil, err
+	}
+	var keys struct {
+		RootToken string `json:"root_token"`
+	}
+	if err := json.Unmarshal(keysData, &keys); err != nil {
+		return nil, err
+	}
+	if keys.RootToken == "" {
+		return nil, fmt.Errorf("root token not found in keys file")
+	}
+	return openbao.NewClient(openBAOAddr, keys.RootToken), nil
+}
 
-	if cfg.Components != nil {
-		if seaweedfsCfg, exists := cfg.Components["seaweedfs"]; exists {
-			if seaweedfsCfg.Config != nil {
-				if key, ok := seaweedfsCfg.Config["access_key"].(string); ok {
-					accessKey = key
-				}
-				if secret, ok := seaweedfsCfg.Config["secret_key"].(string); ok {
-					secretKey = secret
-				}
-			}
-		}
+// storeSeaweedFSCredentials writes freshly generated or literal SeaweedFS keys
+// to OpenBAO and returns the values stack.yaml should keep: ${secret:...}
+// references once stored, or the literal keys when OpenBAO is unavailable.
+func storeSeaweedFSCredentials(cfg *config.Config, current map[string]any, accessKey, secretKey string) (string, string) {
+	if ref, _ := current["access_key"].(string); seaweedfs.IsSecretRef(ref) {
+		return seaweedfs.AccessKeyRef, seaweedfs.SecretKeyRef
+	}
+	store, err := newStackSeaweedFSSecretStore(cfg)
+	if err == nil {
+		_, _, _, err = seaweedfs.ResolveCredentials(context.Background(), store, accessKey, secretKey)
+	}
+	if err != nil {
+		fmt.Printf("  ⚠ Warning: could not store the SeaweedFS keys in OpenBAO (%v); keeping them in stack.yaml\n", err)
+		return accessKey, secretKey
+	}
+	fmt.Println("  ✓ SeaweedFS S3 keys stored in OpenBAO")
+	return seaweedfs.AccessKeyRef, seaweedfs.SecretKeyRef
+}
+
+// getSeaweedFSCredentials retrieves SeaweedFS credentials from config,
+// resolving ${secret:...} references through OpenBAO
+func getSeaweedFSCredentials(cfg *config.Config) (accessKey, secretKey string) {
+	if cfg == nil || cfg.Components == nil {
+		return "", ""
+	}
+	seaweedfsCfg, exists := cfg.Components["seaweedfs"]
+	if !exists || seaweedfsCfg.Config == nil {
+		return "", ""
+	}
+	accessKey, _ = seaweedfsCfg.Config["access_key"].(string)
+	secretKey, _ = seaweedfsCfg.Config["secret_key"].(string)
+	if !seaweedfs.IsSecretRef(accessKey) && !seaweedfs.IsSecretRef(secretKey) {
+		return accessKey, secretKey
 	}
 
+	store, err := newStackSeaweedFSSecretStore(cfg)
+	if err == nil {
+		accessKey, secretKey, _, err = seaweedfs.ResolveCredentials(context.Background(), store, accessKey, secretKey)
+	}
+	if err != nil {
+		fmt.Printf("  ⚠ Warning: could not read the SeaweedFS keys from OpenBAO: %v\n", err)
+		return "", ""
+	}
 	return accessKey, secretKey
 }
 
