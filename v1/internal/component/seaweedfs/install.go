@@ -20,7 +20,46 @@ const (
 	seaweedfsRepoURL  = "https://seaweedfs.github.io/seaweedfs/helm"
 	seaweedfsChart    = "seaweedfs/seaweedfs"
 	seaweedfsS3Secret = "foundry-seaweedfs-s3"
+
+	// MetadataStoragePVC keeps master and filer data on PersistentVolumeClaims.
+	MetadataStoragePVC = "persistentVolumeClaim"
+	// MetadataStorageHostPath keeps master and filer data in node-local
+	// directories, the chart default and what releases before this setting use.
+	MetadataStorageHostPath = "hostPath"
+
+	masterDataSize = "1Gi"
+	filerDataSize  = "5Gi"
 )
+
+// resolveMetadataStorage picks the master/filer storage type. An explicit
+// setting wins. Otherwise new installs get PVCs, and existing releases keep
+// hostPath so their StatefulSets stay upgradeable.
+func resolveMetadataStorage(cfg *Config, releaseExists bool) string {
+	if cfg.MetadataStorage != "" {
+		return cfg.MetadataStorage
+	}
+	if releaseExists {
+		return MetadataStorageHostPath
+	}
+	return MetadataStoragePVC
+}
+
+// metadataDataValues builds a chart `data` block for the master or filer.
+// hostPath returns nil so the chart default (and an existing release's
+// rendering) is left untouched.
+func metadataDataValues(storage, size, storageClass string) map[string]interface{} {
+	if storage != MetadataStoragePVC {
+		return nil
+	}
+	data := map[string]interface{}{
+		"type": MetadataStoragePVC,
+		"size": size,
+	}
+	if storageClass != "" {
+		data["storageClass"] = storageClass
+	}
+	return data
+}
 
 // Install installs SeaweedFS using Helm
 func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cfg *Config) error {
@@ -98,7 +137,12 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 		return fmt.Errorf("failed to add helm repository: %w", err)
 	}
 
-	values := buildHelmValues(cfg)
+	metadataStorage := resolveMetadataStorage(cfg, releaseExists)
+	if releaseExists && cfg.MetadataStorage == "" {
+		fmt.Println("  ⚠ SeaweedFS master and filer data stay on hostPath (node-local) for this existing release.")
+		fmt.Println("    To move them to PersistentVolumeClaims, follow docs/storage.md, then set metadata_storage: persistentVolumeClaim.")
+	}
+	values := buildHelmValues(cfg, metadataStorage)
 	if releaseExists {
 		fmt.Printf("  Upgrading SeaweedFS (current status: %s)...\n", releaseStatus)
 		if err := helmClient.Upgrade(ctx, helm.UpgradeOptions{
@@ -158,8 +202,9 @@ func Install(ctx context.Context, helmClient HelmClient, k8sClient K8sClient, cf
 	return nil
 }
 
-// buildHelmValues constructs Helm values for SeaweedFS installation
-func buildHelmValues(cfg *Config) map[string]interface{} {
+// buildHelmValues constructs Helm values for SeaweedFS installation.
+// metadataStorage is MetadataStoragePVC or MetadataStorageHostPath.
+func buildHelmValues(cfg *Config, metadataStorage string) map[string]interface{} {
 	values := make(map[string]interface{})
 
 	// Start with user-provided values
@@ -172,10 +217,6 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 		"replicas": cfg.MasterReplicas,
 		"port":     9333,
 		"grpcPort": 19333,
-		"persistence": map[string]interface{}{
-			"enabled": true,
-			"size":    "1Gi",
-		},
 		"resources": map[string]interface{}{
 			"requests": map[string]interface{}{
 				"memory": "128Mi",
@@ -186,8 +227,8 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 			},
 		},
 	}
-	if cfg.StorageClass != "" {
-		masterConfig["persistence"].(map[string]interface{})["storageClass"] = cfg.StorageClass
+	if data := metadataDataValues(metadataStorage, masterDataSize, cfg.StorageClass); data != nil {
+		masterConfig["data"] = data
 	}
 	values["master"] = masterConfig
 
@@ -224,10 +265,6 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 		"replicas": cfg.FilerReplicas,
 		"port":     8888,
 		"grpcPort": 18888,
-		"persistence": map[string]interface{}{
-			"enabled": true,
-			"size":    "5Gi",
-		},
 		"resources": map[string]interface{}{
 			"requests": map[string]interface{}{
 				"memory": "128Mi",
@@ -238,8 +275,8 @@ func buildHelmValues(cfg *Config) map[string]interface{} {
 			},
 		},
 	}
-	if cfg.StorageClass != "" {
-		filerConfig["persistence"].(map[string]interface{})["storageClass"] = cfg.StorageClass
+	if data := metadataDataValues(metadataStorage, filerDataSize, cfg.StorageClass); data != nil {
+		filerConfig["data"] = data
 	}
 	values["filer"] = filerConfig
 

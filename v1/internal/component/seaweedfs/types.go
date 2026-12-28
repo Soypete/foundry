@@ -65,6 +65,12 @@ type Config struct {
 	// ServiceMonitorEnabled enables ServiceMonitor for Prometheus metrics (default: true, requires CRD)
 	ServiceMonitorEnabled bool `json:"service_monitor_enabled" yaml:"service_monitor_enabled"`
 
+	// MetadataStorage selects where the master and filer keep their data:
+	// "persistentVolumeClaim" or "hostPath". Left empty, new installs use
+	// persistentVolumeClaim and existing releases keep hostPath, because a
+	// StatefulSet's volumes cannot change in place. See docs/storage.md.
+	MetadataStorage string `json:"metadata_storage" yaml:"metadata_storage"`
+
 	// Values allows passing additional Helm values
 	Values map[string]interface{} `json:"values" yaml:",inline"`
 }
@@ -265,6 +271,10 @@ func ParseConfig(cfg component.ComponentConfig) (*Config, error) {
 		config.ServiceMonitorEnabled = serviceMonitorEnabled
 	}
 
+	if metadataStorage, ok := cfg.GetString("metadata_storage"); ok {
+		config.MetadataStorage = metadataStorage
+	}
+
 	if values, ok := cfg.GetMap("values"); ok {
 		config.Values = values
 	}
@@ -305,6 +315,12 @@ func (c *Config) Validate() error {
 
 	if c.IngressEnabled && c.IngressHostFiler == "" {
 		return fmt.Errorf("ingress_host_filer is required when ingress is enabled")
+	}
+
+	switch c.MetadataStorage {
+	case "", MetadataStoragePVC, MetadataStorageHostPath:
+	default:
+		return fmt.Errorf("metadata_storage must be %q or %q", MetadataStoragePVC, MetadataStorageHostPath)
 	}
 
 	return nil
